@@ -180,24 +180,45 @@ pub(crate) fn fire_block_redstone_event(
     was_powered: bool,
     is_powered: bool,
 ) -> Option<bool> {
+    let old_current = if was_powered { SIGNAL_MAX } else { 0 };
+    let new_current = if is_powered { SIGNAL_MAX } else { 0 };
+    fire_block_redstone_current_event(world, pos, state_id, old_current, new_current)
+        .map(|current| current > 0)
+}
+
+/// Fires `BlockRedstoneEvent` when a block's analog redstone signal changes (`0..=15`).
+/// Checks `HotEvent::BlockRedstone` first so ticks with no listeners avoid cloning `World`
+/// or constructing the event. Returns `None` if cancelled by a plugin.
+pub(crate) fn fire_block_redstone_current_event(
+    world: &std::sync::Arc<World>,
+    pos: BlockPos,
+    state_id: pumpkin_data::BlockStateId,
+    old_current: u8,
+    new_current: u8,
+) -> Option<u8> {
     let Some(server) = world.server.upgrade() else {
-        return Some(is_powered);
+        return Some(new_current);
     };
-    let old_current = if was_powered { 15 } else { 0 };
-    let new_current = if is_powered { 15 } else { 0 };
-    let event = server.plugin_manager.fire_blocking(
-        &server,
+    if !server
+        .plugin_manager
+        .has_hot_event(crate::plugin::HotEvent::BlockRedstone)
+    {
+        return Some(new_current);
+    }
+    let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
         crate::plugin::api::events::block::block_redstone::BlockRedstoneEvent::new(
             world.clone(),
             state_id,
             pos,
-            old_current,
-            new_current,
-        ),
-    );
+            i32::from(old_current),
+            i32::from(new_current),
+        )
+    }) else {
+        return Some(new_current);
+    };
     if event.cancelled {
         None
     } else {
-        Some(event.new_current > 0)
+        Some(u8::try_from(event.new_current.clamp(0, i32::from(SIGNAL_MAX))).unwrap_or(new_current))
     }
 }

@@ -213,6 +213,7 @@ impl<const CALIBRATED: bool> BlockEntity for Sensor<CALIBRATED> {
                     self,
                     power,
                     event.event.vibration_frequency(),
+                    event.event,
                     source.as_ref(),
                 );
             },

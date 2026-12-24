@@ -72,6 +72,18 @@ impl CopperBulbBlock {
         let mut props = CopperBulbLikeProperties::from_state_id(state_id);
         let is_receiving_power = block_receives_redstone_power(world, position);
         if props.powered != is_receiving_power {
+            let Some(next_powered) = super::fire_block_redstone_event(
+                world,
+                *position,
+                state_id,
+                props.powered,
+                is_receiving_power,
+            ) else {
+                return;
+            };
+            if next_powered == props.powered {
+                return;
+            }
             if !props.powered {
                 props.lit = !props.lit;
                 world.play_block_sound(
@@ -84,7 +96,7 @@ impl CopperBulbBlock {
                     *position,
                 );
             }
-            props.powered = is_receiving_power;
+            props.powered = next_powered;
             world.set_block_state(position, props.to_state_id(block), BlockFlags::NOTIFY_ALL);
         }
     }

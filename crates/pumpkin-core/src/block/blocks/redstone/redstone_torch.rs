@@ -271,77 +271,33 @@ impl BlockBehaviour for RedstoneTorchBlock {
                 args.position,
                 props.facing.to_block_direction().opposite(),
             );
-            if props.lit {
-                if !should_be_lit_now {
-                    props.lit = false;
-                    args.world.set_block_state(
-                        args.position,
-                        props.to_state_id(block),
-                        BlockFlags::NOTIFY_ALL,
-                    );
-                    update_neighbors(args.world, args.position);
-                    if is_toggled_too_frequently(args.world, *args.position, true) {
-                        args.world.sync_world_event(
-                            WorldEvent::RedstoneTorchBurnout,
-                            *args.position,
-                            0,
-                        );
-                        args.world.schedule_block_tick(
-                            block,
-                            *args.position,
-                            RESTART_DELAY,
-                            TickPriority::Normal,
-                        );
-                    }
-                }
-            } else if should_be_lit_now
-                && !is_toggled_too_frequently(args.world, *args.position, false)
-            {
-                props.lit = true;
-                args.world.set_block_state(
-                    args.position,
-                    props.to_state_id(block),
-                    BlockFlags::NOTIFY_ALL,
-                );
-                update_neighbors(args.world, args.position);
-            }
+            apply_torch_tick(
+                args.world,
+                block,
+                *args.position,
+                state.id,
+                props.lit,
+                should_be_lit_now,
+                |lit| {
+                    props.lit = lit;
+                    props.to_state_id(block)
+                },
+            );
         } else if block == &Block::REDSTONE_TORCH {
             let mut props = RTorchProps::from_state_id(state.id);
             let should_be_lit_now = should_be_lit(args.world, args.position, BlockDirection::Down);
-            if props.lit {
-                if !should_be_lit_now {
-                    props.lit = false;
-                    args.world.set_block_state(
-                        args.position,
-                        props.to_state_id(block),
-                        BlockFlags::NOTIFY_ALL,
-                    );
-                    update_neighbors(args.world, args.position);
-                    if is_toggled_too_frequently(args.world, *args.position, true) {
-                        args.world.sync_world_event(
-                            WorldEvent::RedstoneTorchBurnout,
-                            *args.position,
-                            0,
-                        );
-                        args.world.schedule_block_tick(
-                            block,
-                            *args.position,
-                            RESTART_DELAY,
-                            TickPriority::Normal,
-                        );
-                    }
-                }
-            } else if should_be_lit_now
-                && !is_toggled_too_frequently(args.world, *args.position, false)
-            {
-                props.lit = true;
-                args.world.set_block_state(
-                    args.position,
-                    props.to_state_id(block),
-                    BlockFlags::NOTIFY_ALL,
-                );
-                update_neighbors(args.world, args.position);
-            }
+            apply_torch_tick(
+                args.world,
+                block,
+                *args.position,
+                state.id,
+                props.lit,
+                should_be_lit_now,
+                |lit| {
+                    props.lit = lit;
+                    props.to_state_id(block)
+                },
+            );
         }
     }
 
@@ -354,6 +310,36 @@ impl BlockBehaviour for RedstoneTorchBlock {
             clear_recent_toggles(args.world, *args.position);
             update_neighbors(args.world, args.position);
         }
+    }
+}
+
+fn apply_torch_tick(
+    world: &Arc<World>,
+    block: &Block,
+    pos: BlockPos,
+    state_id: BlockStateId,
+    is_lit: bool,
+    should_be_lit_now: bool,
+    with_lit: impl FnOnce(bool) -> BlockStateId,
+) {
+    if is_lit {
+        if !should_be_lit_now {
+            if super::fire_block_redstone_event(world, pos, state_id, true, false) != Some(false) {
+                return;
+            }
+            world.set_block_state(&pos, with_lit(false), BlockFlags::NOTIFY_ALL);
+            update_neighbors(world, &pos);
+            if is_toggled_too_frequently(world, pos, true) {
+                world.sync_world_event(WorldEvent::RedstoneTorchBurnout, pos, 0);
+                world.schedule_block_tick(block, pos, RESTART_DELAY, TickPriority::Normal);
+            }
+        }
+    } else if should_be_lit_now && !is_toggled_too_frequently(world, pos, false) {
+        if super::fire_block_redstone_event(world, pos, state_id, false, true) != Some(true) {
+            return;
+        }
+        world.set_block_state(&pos, with_lit(true), BlockFlags::NOTIFY_ALL);
+        update_neighbors(world, &pos);
     }
 }
 

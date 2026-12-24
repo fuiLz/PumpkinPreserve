@@ -22,6 +22,8 @@ pub mod fun;
 pub mod logging;
 /// Networking and protocol configuration options.
 pub mod networking;
+/// Vanilla parity and technical-Minecraft configuration options.
+pub mod parity;
 /// Plugin management configuration options.
 pub mod plugins;
 /// Recipe system configuration options.
@@ -40,6 +42,7 @@ pub use networking::java::JavaConfig;
 pub use networking::lan_broadcast::LANBroadcastConfig;
 pub use networking::management::ManagementServerConfig;
 pub use networking::packet_limiter::PacketLimiterConfig;
+pub use parity::ParityConfig;
 pub use plugins::{PluginOverride, PluginsConfig};
 pub use pvp::PVPConfig;
 pub use server_links::ServerLinksConfig;
@@ -219,6 +222,9 @@ pub struct AdvancedConfiguration {
     /// Update checker configuration.
     #[toml(default = Self::default().update_checker)]
     pub update_checker: UpdateCheckerConfig,
+    /// Vanilla parity and technical-Minecraft options.
+    #[toml(default = Self::default().parity)]
+    pub parity: ParityConfig,
 }
 
 /// Basic configuration for core server settings.

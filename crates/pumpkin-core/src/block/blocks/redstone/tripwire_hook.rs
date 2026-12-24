@@ -212,41 +212,72 @@ impl TripwireHookBlock {
 
         if j > 0 {
             let end_hook_pos = start_hook_pos.offset_dir(start_hook_props.facing.to_offset(), j);
-            let future_hook_facing = start_hook_props.facing.opposite();
-            let mut future_end_hook_state = future_hook_state;
-            future_end_hook_state.facing = future_hook_facing;
-            world.set_block_state(
-                &end_hook_pos,
-                future_end_hook_state.to_state_id(&Block::TRIPWIRE_HOOK),
-                BlockFlags::NOTIFY_ALL,
-            );
-            Self::update_neighbors_on_axis(
-                &Block::TRIPWIRE_HOOK,
-                world,
-                end_hook_pos,
-                BlockDirection::from_cardinal_direction(future_hook_facing),
-            );
-            Self::play_sound(
-                world,
-                &end_hook_pos,
-                future_attached,
-                future_powered,
-                start_hook_props.attached,
-                start_hook_props.powered,
-            );
+            let end_old_state_id = world.get_block_state_id(&end_hook_pos);
+            let end_old_powered = TripwireHookProperties::from_state_id(end_old_state_id).powered;
+            let end_powered = if end_old_powered == future_powered {
+                future_powered
+            } else {
+                super::fire_block_redstone_event(
+                    world,
+                    end_hook_pos,
+                    end_old_state_id,
+                    end_old_powered,
+                    future_powered,
+                )
+                .unwrap_or(end_old_powered)
+            };
+            if world.get_block(&end_hook_pos) == &Block::TRIPWIRE_HOOK {
+                let future_hook_facing = start_hook_props.facing.opposite();
+                let mut future_end_hook_state = future_hook_state;
+                future_end_hook_state.powered = end_powered;
+                future_end_hook_state.facing = future_hook_facing;
+                world.set_block_state(
+                    &end_hook_pos,
+                    future_end_hook_state.to_state_id(&Block::TRIPWIRE_HOOK),
+                    BlockFlags::NOTIFY_ALL,
+                );
+                Self::update_neighbors_on_axis(
+                    &Block::TRIPWIRE_HOOK,
+                    world,
+                    end_hook_pos,
+                    BlockDirection::from_cardinal_direction(future_hook_facing),
+                );
+                Self::play_sound(
+                    world,
+                    &end_hook_pos,
+                    future_attached,
+                    end_powered,
+                    start_hook_props.attached,
+                    start_hook_props.powered,
+                );
+            }
         }
+
+        let start_powered = if skip_state_update || start_hook_props.powered == future_powered {
+            future_powered
+        } else {
+            super::fire_block_redstone_event(
+                world,
+                start_hook_pos,
+                start_hook_state_id,
+                start_hook_props.powered,
+                future_powered,
+            )
+            .unwrap_or(start_hook_props.powered)
+        };
 
         Self::play_sound(
             world,
             &start_hook_pos,
             future_attached,
-            future_powered,
+            start_powered,
             start_hook_props.attached,
             start_hook_props.powered,
         );
 
         if !skip_state_update && world.get_block(&start_hook_pos) == &Block::TRIPWIRE_HOOK {
             let mut future_start_hook_state = future_hook_state;
+            future_start_hook_state.powered = start_powered;
             future_start_hook_state.facing = start_hook_props.facing;
             world.set_block_state(
                 &start_hook_pos,

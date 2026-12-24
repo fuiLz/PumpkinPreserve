@@ -53,6 +53,11 @@ impl BlockBehaviour for RepeaterBlock {
         // Vanilla's `DiodeBlock.tick` just does `setBlock(..., 2)`, which still calls the neighbor
         // in front. Pumpkin's `placed` only sets the block-type, so `update_target` below does it.
         if now_powered && !should_be_powered {
+            if super::fire_block_redstone_event(args.world, *args.position, state.id, true, false)
+                != Some(false)
+            {
+                return;
+            }
             props.powered = false;
             args.world.set_block_state(
                 args.position,
@@ -67,6 +72,11 @@ impl BlockBehaviour for RepeaterBlock {
                 block,
             );
         } else if !now_powered {
+            if super::fire_block_redstone_event(args.world, *args.position, state.id, false, true)
+                != Some(true)
+            {
+                return;
+            }
             props.powered = true;
             args.world.set_block_state(
                 args.position,

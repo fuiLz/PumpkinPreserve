@@ -67,6 +67,15 @@ fn sculk_sensor_phase(block: &Block, state_id: BlockStateId) -> SculkSensorPhase
     }
 }
 
+/// Both sensor variants carry the same redstone power property under different types.
+fn sculk_sensor_power(block: &Block, state_id: BlockStateId) -> u8 {
+    if block.id == BlockId::CALIBRATED_SCULK_SENSOR {
+        CalibratedSculkSensorLikeProperties::from_state_id(state_id).power
+    } else {
+        SculkSensorLikeProperties::from_state_id(state_id).power
+    }
+}
+
 fn get_calibrated_sculk_sensor_input_strength(
     world: &World,
     pos: &BlockPos,
@@ -147,6 +156,75 @@ fn click(world: &World, pos: &BlockPos, active: bool) {
     );
 }
 
+fn fire_block_receive_game_event(
+    world: &Arc<World>,
+    pos: BlockPos,
+    game_event: GameEvent,
+    source: Option<&Arc<dyn EntityBase>>,
+) -> bool {
+    let Some(server) = world.server.upgrade() else {
+        return true;
+    };
+    if !server
+        .plugin_manager
+        .has_hot_event(crate::plugin::HotEvent::BlockReceiveGame)
+    {
+        return true;
+    }
+    server
+        .plugin_manager
+        .fire_blocking_lazy(&server, || {
+            crate::plugin::api::events::block::block_receive_game::BlockReceiveGameEvent::new(
+                pos,
+                world.clone(),
+                game_event.name().to_string(),
+                source.cloned(),
+            )
+        })
+        .is_none_or(|event| !event.cancelled)
+}
+
+fn emit_resonator_events(
+    world: &Arc<World>,
+    pos: &BlockPos,
+    frequency: u8,
+    source: Option<&Arc<dyn EntityBase>>,
+    still_active: impl Fn() -> bool,
+) -> bool {
+    for direction in BlockDirection::all() {
+        let neighbor = pos.offset(direction.to_offset());
+        let (resonator, affected) = world.get_block_and_state(&neighbor);
+        if resonator.has_tag(&tag::Block::MINECRAFT_VIBRATION_RESONATORS) {
+            let index = usize::from(frequency);
+            world.emit_game_event_with_context(
+                RESONANCE_EVENTS[index - 1].name(),
+                neighbor.to_centered_f64(),
+                &GameEventContext::from_source(source, Some(affected)),
+            );
+            if !still_active() {
+                return false;
+            }
+            let pitch = NoteBlock::get_note_pitch(RESONANCE_NOTES[index]);
+            world.broadcast_to_chunk_bedrock(
+                neighbor.chunk_position(),
+                &CLevelEvent {
+                    event_id: VarInt(LevelEvent::SoundAmethystResonate as i32),
+                    position: neighbor.to_f64().to_f32_lossy(),
+                    data: VarInt((pitch * 1000.0) as i32),
+                },
+            );
+            world.play_sound_fine(
+                Sound::BlockAmethystBlockResonate,
+                SoundCategory::Blocks,
+                &neighbor.to_centered_f64(),
+                1.0,
+                pitch,
+            );
+        }
+    }
+    true
+}
+
 impl SculkSensorBlock {
     pub(crate) fn can_receive(
         world: &World,
@@ -170,6 +248,7 @@ impl SculkSensorBlock {
         sensor: &Sensor<CALIBRATED>,
         power: u8,
         frequency: u8,
+        game_event: GameEvent,
         source: Option<&Arc<dyn EntityBase>>,
     ) {
         let pos = &sensor.position;
@@ -182,7 +261,19 @@ impl SculkSensorBlock {
         if block.id != expected || sculk_sensor_phase(block, state) != SculkSensorPhase::Inactive {
             return;
         }
-        let active = with_phase(state, SculkSensorPhase::Active, power);
+        if !fire_block_receive_game_event(world, *pos, game_event, source) {
+            return;
+        }
+        let next_power = if power > 0 {
+            let Some(next) = super::fire_block_redstone_current_event(world, *pos, state, 0, power)
+            else {
+                return;
+            };
+            next
+        } else {
+            0
+        };
+        let active = with_phase(state, SculkSensorPhase::Active, next_power);
         let installed = || {
             world.get_live_block_entity(pos).is_some_and(|be| {
                 be.as_any()
@@ -223,36 +314,8 @@ impl SculkSensorBlock {
         if !still_active() {
             return;
         }
-        for direction in BlockDirection::all() {
-            let neighbor = pos.offset(direction.to_offset());
-            let (resonator, affected) = world.get_block_and_state(&neighbor);
-            if resonator.has_tag(&tag::Block::MINECRAFT_VIBRATION_RESONATORS) {
-                let index = usize::from(frequency);
-                world.emit_game_event_with_context(
-                    RESONANCE_EVENTS[index - 1].name(),
-                    neighbor.to_centered_f64(),
-                    &GameEventContext::from_source(source, Some(affected)),
-                );
-                if !still_active() {
-                    return;
-                }
-                let pitch = NoteBlock::get_note_pitch(RESONANCE_NOTES[index]);
-                world.broadcast_to_chunk_bedrock(
-                    neighbor.chunk_position(),
-                    &CLevelEvent {
-                        event_id: VarInt(LevelEvent::SoundAmethystResonate as i32),
-                        position: neighbor.to_f64().to_f32_lossy(),
-                        data: VarInt((pitch * 1000.0) as i32),
-                    },
-                );
-                world.play_sound_fine(
-                    Sound::BlockAmethystBlockResonate,
-                    SoundCategory::Blocks,
-                    &neighbor.to_centered_f64(),
-                    1.0,
-                    pitch,
-                );
-            }
+        if !emit_resonator_events(world, pos, frequency, source, still_active) {
+            return;
         }
         world.emit_game_event_with_context(
             GameEvent::SculkSensorTendrilsClicking.name(),
@@ -391,7 +454,18 @@ impl BlockBehaviour for SculkSensorBlock {
             SculkSensorPhase::Cooldown => SculkSensorPhase::Inactive,
             SculkSensorPhase::Inactive => return,
         };
-        let updated = with_phase(state, next, 0);
+        let old_power = sculk_sensor_power(args.block, state);
+        let next_power = if old_power > 0 {
+            let Some(next_p) =
+                super::fire_block_redstone_current_event(world, *pos, state, old_power, 0)
+            else {
+                return;
+            };
+            next_p
+        } else {
+            0
+        };
+        let updated = with_phase(state, next, next_power);
         let original = world.get_live_block_entity(pos);
         if world
             .set_block_state_if(pos, updated, BlockFlags::NOTIFY_ALL, |old| old == state)
@@ -506,5 +580,159 @@ mod tests {
             direction: BlockDirection::South,
         });
         assert_eq!(south_power, 15);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sculk_sensor_receive_game_event_cancel_prevents_activation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support;
+        use crate::plugin::api::events::block::block_receive_game::BlockReceiveGameEvent;
+        use crate::plugin::{BoxFuture, EventPriority, EventRwHandler, HotEvent};
+        use crate::server::Server;
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+        use std::sync::Mutex;
+
+        struct ReceiveGameHandler {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl EventRwHandler<BlockReceiveGameEvent> for ReceiveGameHandler {
+            fn handle<'a>(
+                &'a self,
+                _server: &'a Arc<Server>,
+                event: &'a mut BlockReceiveGameEvent,
+            ) -> BoxFuture<'a, ()> {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event.game_event.clone());
+                event.cancelled = true;
+                Box::pin(async {})
+            }
+        }
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        server.plugin_manager.register_blocking(
+            Arc::new(ReceiveGameHandler { seen: seen.clone() }),
+            EventPriority::Normal,
+            Some("test_sculk_receive_game".to_string()),
+        );
+        assert!(
+            server
+                .plugin_manager
+                .has_hot_event(HotEvent::BlockReceiveGame)
+        );
+
+        let pos = BlockPos::new(8, 64, 8);
+        world.set_block_state(
+            &pos,
+            Block::SCULK_SENSOR.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        let sensor = SculkSensorBlockEntity::new(pos);
+        SculkSensorBlock::activate(&world, &sensor, 15, 1, GameEvent::Step, None);
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            &[GameEvent::Step.name().to_string()]
+        );
+        assert_eq!(
+            sculk_sensor_phase(&Block::SCULK_SENSOR, world.get_block_state_id(&pos)),
+            SculkSensorPhase::Inactive
+        );
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sculk_sensor_cooldown_fires_redstone_event_when_power_nonzero()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::ai::test_support;
+        use crate::plugin::api::events::block::block_redstone::BlockRedstoneEvent;
+        use crate::plugin::{BoxFuture, EventPriority, EventRwHandler};
+        use crate::server::Server;
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+        use std::sync::Mutex;
+
+        struct RedstoneLogHandler {
+            transitions: Arc<Mutex<Vec<(i32, i32)>>>,
+        }
+
+        impl EventRwHandler<BlockRedstoneEvent> for RedstoneLogHandler {
+            fn handle<'a>(
+                &'a self,
+                _server: &'a Arc<Server>,
+                event: &'a mut BlockRedstoneEvent,
+            ) -> BoxFuture<'a, ()> {
+                self.transitions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((event.old_current, event.new_current));
+                Box::pin(async {})
+            }
+        }
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+
+        let transitions = Arc::new(Mutex::new(Vec::new()));
+        server.plugin_manager.register_blocking(
+            Arc::new(RedstoneLogHandler {
+                transitions: transitions.clone(),
+            }),
+            EventPriority::Normal,
+            Some("test_sculk_cooldown_redstone".to_string()),
+        );
+        let pos = BlockPos::new(8, 64, 8);
+        let mut props = SculkSensorLikeProperties::default(&Block::SCULK_SENSOR);
+        props.sculk_sensor_phase = SculkSensorPhase::Cooldown;
+        props.power = 7;
+        let cooldown_state = props.to_state_id(&Block::SCULK_SENSOR);
+        // Place the inactive sensor first so `placed` does not reset our synthetic cooldown power.
+        world.set_block_state(
+            &pos,
+            Block::SCULK_SENSOR.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        world.set_block_state(&pos, cooldown_state, BlockFlags::NOTIFY_LISTENERS);
+
+        SculkSensorBlock.on_scheduled_tick(OnScheduledTickArgs {
+            world: &world,
+            block: &Block::SCULK_SENSOR,
+            state_id: cooldown_state,
+            position: &pos,
+        });
+        assert_eq!(
+            transitions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            &[(7, 0)]
+        );
+        let final_props = SculkSensorLikeProperties::from_state_id(world.get_block_state_id(&pos));
+        assert_eq!(final_props.sculk_sensor_phase, SculkSensorPhase::Inactive);
+        assert_eq!(final_props.power, 0);
+
+        world.level.shutdown().await;
+        Ok(())
     }
 }

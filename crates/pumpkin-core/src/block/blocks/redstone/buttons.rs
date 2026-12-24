@@ -94,6 +94,16 @@ impl BlockBehaviour for ButtonBlock {
                     TickPriority::Normal,
                 );
             } else {
+                if super::fire_block_redstone_event(
+                    args.world,
+                    *args.position,
+                    state.id,
+                    true,
+                    false,
+                ) != Some(false)
+                {
+                    return;
+                }
                 props.powered = false;
                 args.world.set_block_state(
                     args.position,
@@ -183,6 +193,9 @@ impl ButtonBlock {
 
         let mut button_props = ButtonLikeProperties::from_state_id(state);
         if button_props.powered {
+            return false;
+        }
+        if super::fire_block_redstone_event(world, *block_pos, state, false, true) != Some(true) {
             return false;
         }
 

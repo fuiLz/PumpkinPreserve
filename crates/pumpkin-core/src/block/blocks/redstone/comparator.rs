@@ -325,21 +325,39 @@ impl ComparatorBlock {
     }
 
     fn update(&self, world: &Arc<World>, pos: BlockPos, state: &BlockState, block: &Block) {
-        let future_level = i32::from(self.calculate_output_signal(world, pos, state, block));
-        let mut now_level = 0;
+        let mut future_level = self.calculate_output_signal(world, pos, state, block);
+        let comparator_entity = world.get_block_entity(&pos);
+        let now_level = comparator_entity
+            .as_ref()
+            .and_then(|be| be.as_any().downcast_ref::<ComparatorBlockEntity>())
+            .map_or(0, |comparator| {
+                comparator.output_signal.load(Ordering::Relaxed)
+            });
 
-        if let Some(blockentity) = world.get_block_entity(&pos)
+        if now_level != future_level {
+            let Some(next_level) = super::fire_block_redstone_current_event(
+                world,
+                pos,
+                state.id,
+                now_level,
+                future_level,
+            ) else {
+                return;
+            };
+            future_level = next_level;
+        }
+
+        if let Some(blockentity) = comparator_entity.as_ref()
             && let Some(comparator) = blockentity.as_any().downcast_ref::<ComparatorBlockEntity>()
         {
-            now_level = i32::from(comparator.output_signal.load(Ordering::Relaxed));
             comparator
                 .output_signal
-                .store(future_level as u8, Ordering::Relaxed);
+                .store(future_level, Ordering::Relaxed);
         }
 
         let mut props = ComparatorLikeProperties::from_state_id(state.id);
         if now_level != future_level || props.mode == ModeComparator::Compare {
-            let future_power = self.has_power(world, pos, state, block);
+            let future_power = future_level > 0;
             let now_power = props.powered;
 
             if now_power && !future_power {

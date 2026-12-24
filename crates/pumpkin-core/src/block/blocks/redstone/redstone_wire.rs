@@ -281,7 +281,30 @@ pub fn update_power_strength(world: &Arc<World>, pos: &BlockPos) {
     let target_strength = calculate_target_strength(world, pos);
 
     if wire.power != target_strength {
-        wire.power = target_strength;
+        let old_power = wire.power;
+        let next_power = if let Some(server) = world.server.upgrade()
+            && server
+                .plugin_manager
+                .has_hot_event(crate::plugin::HotEvent::BlockRedstone)
+            && server.advanced_config.parity.redstone_fire_wire_events
+        {
+            match super::fire_block_redstone_current_event(
+                world,
+                *pos,
+                state.id,
+                old_power,
+                target_strength,
+            ) {
+                Some(power) => power,
+                None => return,
+            }
+        } else {
+            target_strength
+        };
+        if next_power == old_power {
+            return;
+        }
+        wire.power = next_power;
         let new_state_id = wire.to_state_id(&Block::REDSTONE_WIRE);
 
         world.set_block_state(pos, new_state_id, BlockFlags::NOTIFY_LISTENERS);

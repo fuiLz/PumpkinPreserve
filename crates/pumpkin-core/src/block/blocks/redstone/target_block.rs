@@ -62,20 +62,39 @@ impl BlockBehaviour for TargetBlock {
         {
             let power = get_redstone_strength(args.hit_pos);
             let mut props = TargetProperties::from_state_id(args.state.id);
-            props.r#power = power;
+            let old_power = props.r#power;
+            let Some(next_power) = super::fire_block_redstone_current_event(
+                args.world,
+                *args.position,
+                args.state.id,
+                old_power,
+                power,
+            ) else {
+                return;
+            };
+            if next_power == old_power {
+                return;
+            }
+            props.r#power = next_power;
             args.world.set_block_state(
                 args.position,
                 props.to_state_id(args.block),
                 BlockFlags::NOTIFY_ALL,
             );
-            let entity_type = args.projectile.get_entity().entity_type;
-            let delay = if is_abstract_arrow(entity_type) {
-                20
-            } else {
-                8
-            };
-            args.world
-                .schedule_block_tick(args.block, *args.position, delay, TickPriority::Normal);
+            if next_power != 0 {
+                let entity_type = args.projectile.get_entity().entity_type;
+                let delay = if is_abstract_arrow(entity_type) {
+                    20
+                } else {
+                    8
+                };
+                args.world.schedule_block_tick(
+                    args.block,
+                    *args.position,
+                    delay,
+                    TickPriority::Normal,
+                );
+            }
         }
     }
 
@@ -83,7 +102,20 @@ impl BlockBehaviour for TargetBlock {
         let state_id = args.world.get_block_state_id(args.position);
         let mut props = TargetProperties::from_state_id(state_id);
         if props.r#power != 0 {
-            props.r#power = 0;
+            let old_power = props.r#power;
+            let Some(next_power) = super::fire_block_redstone_current_event(
+                args.world,
+                *args.position,
+                state_id,
+                old_power,
+                0,
+            ) else {
+                return;
+            };
+            if next_power == old_power {
+                return;
+            }
+            props.r#power = next_power;
             args.world.set_block_state(
                 args.position,
                 props.to_state_id(args.block),

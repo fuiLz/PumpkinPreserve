@@ -35,6 +35,16 @@ impl BlockBehaviour for RedstoneLamp {
                         TickPriority::Normal,
                     );
                 } else {
+                    if super::fire_block_redstone_event(
+                        args.world,
+                        *args.position,
+                        state.id,
+                        false,
+                        true,
+                    ) != Some(true)
+                    {
+                        return;
+                    }
                     props.lit = !props.lit;
                     args.world.set_block_state(
                         args.position,
@@ -53,6 +63,11 @@ impl BlockBehaviour for RedstoneLamp {
         let is_receiving_power = block_receives_redstone_power(args.world, args.position);
 
         if is_lit && !is_receiving_power {
+            if super::fire_block_redstone_event(args.world, *args.position, state.id, true, false)
+                != Some(false)
+            {
+                return;
+            }
             let block = args.world.get_block(args.position);
             let mut props = RedstoneLampProperties::from_state_id(state.id);
             props.lit = !props.lit;

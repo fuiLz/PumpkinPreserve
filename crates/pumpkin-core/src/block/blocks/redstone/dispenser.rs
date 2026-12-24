@@ -47,6 +47,7 @@ use crate::item::items::bucket::{dispense_filled_bucket_at, try_pickup_fluid_at}
 use crate::item::items::honeycomb::try_wax_block;
 use crate::item::items::ignite::ignition::Ignition;
 use crate::item::items::spawn_egg::prepare_egg_mob;
+use crate::plugin::api::events::block::block_dispense_armor::BlockDispenseArmorEvent;
 use crate::plugin::api::events::block::block_shear_entity::BlockShearEntityEvent;
 use crate::plugin::api::events::entity::creature_spawn::CreatureSpawnReason;
 use crate::world::World;
@@ -382,7 +383,7 @@ impl DispenserBlock {
             DispenseBehaviorKind::EquipSulfurCube => {
                 (is_swallowable_item(item) && Self::dispense_sulfur_cube_block(ctx, item)).into()
             }
-            DispenseBehaviorKind::Equip => Self::dispense_equipment(ctx, item).into(),
+            DispenseBehaviorKind::Equip => Self::dispense_equipment(ctx, item),
             DispenseBehaviorKind::ChargeRespawnAnchor => {
                 match Self::dispense_glowstone(ctx, item) {
                     Some(true) => DispenseResult::Success,
@@ -1390,20 +1391,18 @@ impl DispenserBlock {
         true
     }
 
-    fn dispense_equipment(ctx: &DispenseContext<'_>, item: &mut ItemStack) -> bool {
-        let (slot, allowed_entities, equip_sound) = {
-            let Some(equippable) = item.get_data_component::<EquippableImpl>() else {
-                return false;
-            };
-            if !equippable.dispensable {
-                return false;
-            }
-            (
-                equippable.slot,
-                equippable.allowed_entities.clone(),
-                equippable.equip_sound.clone(),
-            )
+    fn dispense_equipment(ctx: &DispenseContext<'_>, item: &mut ItemStack) -> DispenseResult {
+        let Some(equippable) = item.get_data_component::<EquippableImpl>() else {
+            return DispenseResult::Failure;
         };
+        if !equippable.dispensable {
+            return DispenseResult::Failure;
+        }
+        let (slot, allowed_entities, equip_sound) = (
+            equippable.slot,
+            equippable.allowed_entities.clone(),
+            equippable.equip_sound.clone(),
+        );
 
         let target_box = BoundingBox::from_block(&Self::target_position(ctx));
         let players = ctx
@@ -1412,6 +1411,7 @@ impl DispenserBlock {
             .into_iter()
             .map(|player| player as Arc<dyn EntityBase>);
 
+        let mut cancelled = false;
         for entity in ctx
             .world
             .get_entities_at_box(&target_box)
@@ -1431,19 +1431,45 @@ impl DispenserBlock {
                 continue;
             }
 
+            let equipment_empty = living
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(slot)
+                .is_empty();
+            if !equipment_empty {
+                continue;
+            }
+
+            let mut to_equip = item.copy_with_count(1);
+            if let Some(server) = ctx.world.server.upgrade() {
+                let event = BlockDispenseArmorEvent::new(
+                    *ctx.position,
+                    ctx.world.clone(),
+                    entity.clone(),
+                    to_equip,
+                );
+                let event = server.plugin_manager.fire_blocking(&server, event);
+                if event.cancelled || event.item.is_empty() {
+                    cancelled = true;
+                    continue;
+                }
+                to_equip = event.item;
+            }
+
             let mut equipment = living
                 .entity_equipment
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !equipment.get(slot).is_empty() {
+            if !equipment.get(slot).is_empty() || item.is_empty() {
                 continue;
             }
 
-            let stack = item.split(1);
-            equipment.put(slot, stack.clone());
+            item.decrement(1);
+            equipment.put(slot, to_equip.clone());
             drop(equipment);
 
-            living.send_equipment_changes(&[(slot.clone(), stack)]);
+            living.send_equipment_changes(&[(slot.clone(), to_equip)]);
             let pos = entity.get_entity().pos.load();
             ctx.world.emit_game_event(GameEvent::Equip.name(), pos);
             if let Some(mob) = entity.get_mob() {
@@ -1466,10 +1492,14 @@ impl DispenserBlock {
                     .play_sound_event(equip_sound, SoundCategory::Blocks, &pos);
             }
 
-            return true;
+            return DispenseResult::Success;
         }
 
-        false
+        if cancelled {
+            DispenseResult::StoppingFailure
+        } else {
+            DispenseResult::Failure
+        }
     }
 
     fn consume_with_remainder(
@@ -1907,6 +1937,106 @@ mod tests {
                     .map(|c| (c.has_body_item(), c.can_explode()))
             });
         assert_eq!(spawned_cube, Some((true, true)));
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    struct ArmorEventHandler {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        override_diamond: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::plugin::EventRwHandler<BlockDispenseArmorEvent> for ArmorEventHandler {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<crate::server::Server>,
+            event: &'a mut BlockDispenseArmorEvent,
+        ) -> crate::plugin::BoxFuture<'a, ()> {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.cancel.load(Ordering::Relaxed) {
+                event.cancelled = true;
+            } else if self.override_diamond.load(Ordering::Relaxed) {
+                event.item = ItemStack::new(1, &Item::DIAMOND_HELMET);
+            }
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispenser_block_dispense_armor_event_cancel_and_override() -> TestResult {
+        use crate::plugin::EventPriority;
+        use pumpkin_data::data_component_impl::EquipmentSlot;
+        use pumpkin_data::dimension::Dimension;
+        use pumpkin_world::chunk::ChunkData;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let folder = tempfile::tempdir()?;
+        let server = crate::entity::ai::test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        world.level.loaded_chunks.insert(
+            pumpkin_util::math::vector2::Vector2::new(0, 0),
+            ChunkData::empty_sync(0, 0),
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(true));
+        let override_diamond = Arc::new(AtomicBool::new(false));
+        server.plugin_manager.register_blocking(
+            Arc::new(ArmorEventHandler {
+                calls: calls.clone(),
+                cancel: cancel.clone(),
+                override_diamond: override_diamond.clone(),
+            }),
+            EventPriority::Normal,
+            Some("test_armor_dispense".to_string()),
+        );
+
+        let dispenser_pos = BlockPos::new(4, 64, 4);
+        let stand = Arc::new(ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            BlockPos::new(4, 64, 5).to_centered_f64(),
+            &EntityType::ARMOR_STAND,
+        )));
+        world.spawn_entity(stand.clone());
+
+        let rest = fire_dispenser(
+            &world,
+            dispenser_pos,
+            Facing::South,
+            ItemStack::new(2, &Item::IRON_HELMET),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(rest.item_count, 2);
+        let living = stand.get_living_entity().ok_or("missing living entity")?;
+        let empty_after_cancel = living
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&EquipmentSlot::HEAD)
+            .is_empty();
+        assert!(empty_after_cancel);
+
+        cancel.store(false, Ordering::Relaxed);
+        override_diamond.store(true, Ordering::Relaxed);
+        let rest = fire_dispenser(
+            &world,
+            dispenser_pos,
+            Facing::South,
+            ItemStack::new(2, &Item::IRON_HELMET),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(rest.item_count, 1);
+        let equipped_item = living
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&EquipmentSlot::HEAD)
+            .item
+            .id;
+        assert_eq!(equipped_item, Item::DIAMOND_HELMET.id);
 
         world.level.shutdown().await;
         Ok(())

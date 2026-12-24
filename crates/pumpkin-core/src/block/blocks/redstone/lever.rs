@@ -114,7 +114,20 @@ impl LeverBlock {
         }
 
         let mut lever_props = LeverLikeProperties::from_state_id(state);
-        lever_props.powered = !lever_props.powered;
+        let target_powered = !lever_props.powered;
+        let Some(next_powered) = super::fire_block_redstone_event(
+            world,
+            *block_pos,
+            state,
+            lever_props.powered,
+            target_powered,
+        ) else {
+            return;
+        };
+        if next_powered == lever_props.powered {
+            return;
+        }
+        lever_props.powered = next_powered;
         if world
             .set_block_state_if(
                 block_pos,

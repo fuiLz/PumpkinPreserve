@@ -93,7 +93,19 @@ impl DaylightDetectorBlock {
         );
 
         if props.power != target {
-            props.power = target;
+            let Some(next_power) = super::fire_block_redstone_current_event(
+                world,
+                *block_pos,
+                state.id,
+                props.power,
+                target,
+            ) else {
+                return;
+            };
+            if next_power == props.power {
+                return;
+            }
+            props.power = next_power;
             let new_state = props.to_state_id(block);
             world.set_block_state(block_pos, new_state, BlockFlags::NOTIFY_ALL);
         }
