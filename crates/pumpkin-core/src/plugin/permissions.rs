@@ -68,6 +68,25 @@ pub const SYS_INFO_OS: &str = "sys.info.os";
 /// Allows the plugin to initiate a server shutdown.
 pub const SERVER_SHUTDOWN: &str = "server.shutdown";
 
+/// Hook for dynamic player permission providers (e.g. LuckPerms-like plugins).
+///
+/// Return `Some(true)` to allow, `Some(false)` to deny, or `None` to fall back
+/// to the server's built-in `PermissionManager`.
+pub trait PermissionProvider: Send + Sync {
+    /// Plugin name that owns this provider, used to clear it automatically on unload.
+    fn owner(&self) -> Option<&str> {
+        None
+    }
+
+    /// Evaluates whether `player_uuid` holds `permission` given their operator level.
+    fn has_permission(
+        &self,
+        player_uuid: &uuid::Uuid,
+        permission: &str,
+        player_op_level: pumpkin_util::PermissionLvl,
+    ) -> Option<bool>;
+}
+
 #[must_use]
 pub fn get_permission_description(permission: &str) -> Option<&'static str> {
     match permission {

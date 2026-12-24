@@ -162,17 +162,92 @@ impl Context {
         name: N,
         service: Arc<T>,
     ) {
+        self.register_service_with_priority(name, service, crate::plugin::ServicePriority::Normal)
+            .await;
+    }
+
+    /// Registers a service with an explicit [`ServicePriority`](crate::plugin::ServicePriority).
+    ///
+    /// Higher-priority providers win lookups; when the active provider unregisters or its
+    /// owning plugin unloads, the next-highest-priority provider is automatically promoted.
+    pub async fn register_service_with_priority<N: Into<String>, T: Payload + 'static>(
+        &self,
+        name: N,
+        service: Arc<T>,
+        priority: crate::plugin::ServicePriority,
+    ) {
+        let name = name.into();
+        if self.is_closed() {
+            return;
+        }
+        if self
+            .plugin_manager
+            .has_handlers::<crate::plugin::api::events::server::service_register::ServiceRegisterEvent>()
+        {
+            let event =
+                crate::plugin::api::events::server::service_register::ServiceRegisterEvent::new(
+                    name.clone(),
+                );
+            let event = self.plugin_manager.fire(&self.server, event).await;
+            if event.cancelled {
+                return;
+            }
+        }
         // Owner recorded: unloading it takes the service off again
-        let service = crate::plugin::Service {
+        let entry = crate::plugin::Service {
             owner: self.metadata.name.clone(),
+            priority,
             payload: service,
         };
         let mut services = self.plugin_manager.services.write().await;
         // Checked under the sweep's lock: no insert can land after it
-        if self.is_closed() {
-            return;
+        if !self.is_closed() {
+            services.insert(name, entry);
         }
-        services.insert(name.into(), service);
+    }
+
+    /// Unregisters this plugin's provider for `name`, promoting the next-highest-priority
+    /// provider if one exists.
+    pub async fn unregister_service(&self, name: &str) -> bool {
+        let has_owned = {
+            let services = self.plugin_manager.services.read().await;
+            services.has_owner(name, &self.metadata.name)
+        };
+        if !has_owned {
+            return false;
+        }
+        if self
+            .plugin_manager
+            .has_handlers::<crate::plugin::api::events::server::service_unregister::ServiceUnregisterEvent>()
+        {
+            let event =
+                crate::plugin::api::events::server::service_unregister::ServiceUnregisterEvent::new(
+                    name.to_owned(),
+                );
+            let event = self.plugin_manager.fire(&self.server, event).await;
+            if event.cancelled {
+                return false;
+            }
+        }
+        let mut services = self.plugin_manager.services.write().await;
+        services.remove_owned(name, &self.metadata.name).is_some()
+    }
+
+    /// Lists all active service names in sorted order.
+    pub async fn list_services(&self) -> Vec<String> {
+        let services = self.plugin_manager.services.read().await;
+        services.names()
+    }
+
+    /// Returns the plugin name owning the currently active provider for `name`.
+    pub async fn get_service_owner(&self, name: &str) -> Option<String> {
+        let services = self.plugin_manager.services.read().await;
+        services.get_entry(name).map(|s| s.owner.clone())
+    }
+
+    /// Retrieves a registered service using `T::get_name_static()` as the lookup key.
+    pub async fn get_service_by_type<T: Payload + 'static>(&self) -> Option<Arc<T>> {
+        self.get_service::<T>(T::get_name_static()).await
     }
 
     /// Admits these Java client versions for this plugin, replacing its earlier set.
@@ -399,6 +474,26 @@ impl Context {
         self.permission_manager.register_permission(permission)
     }
 
+    /// Registers a dynamic player permission provider (e.g. a LuckPerms-like plugin).
+    ///
+    /// Automatically cleared when this plugin unloads.
+    pub fn set_permission_provider(
+        &self,
+        provider: Arc<dyn crate::plugin::permissions::PermissionProvider>,
+    ) {
+        if self.is_closed() {
+            return;
+        }
+        self.plugin_manager
+            .set_permission_provider(Some(self.metadata.name.clone()), provider);
+    }
+
+    /// Clears this plugin's dynamic player permission provider, if active.
+    pub fn clear_permission_provider(&self) {
+        self.plugin_manager
+            .clear_permission_provider(Some(&self.metadata.name));
+    }
+
     /// Check if a player has a permission
     #[must_use]
     pub fn player_has_permission(&self, player_uuid: &uuid::Uuid, permission: &str) -> bool {
@@ -407,6 +502,13 @@ impl Context {
             .server
             .get_player_by_uuid(*player_uuid)
             .map_or(PermissionLvl::Zero, |player| player.permission_lvl.load());
+
+        if let Some(allowed) =
+            self.plugin_manager
+                .check_permission_provider(player_uuid, permission, player_op_level)
+        {
+            return allowed;
+        }
 
         self.permission_manager
             .has_permission(player_uuid, permission, player_op_level)

@@ -590,6 +590,7 @@ impl PluginManager {
         // Plain data, nothing to hold back for the library
         self.java_versions.unregister(source);
         self.bedrock_versions.unregister(source);
+        self.clear_permission_provider(Some(source));
         let services = self.services.write().await.take_owned(source);
         let mut loaders = Vec::new();
         self.loaders.write().await.retain(|registered| {

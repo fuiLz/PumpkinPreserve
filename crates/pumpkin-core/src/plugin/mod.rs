@@ -26,10 +26,11 @@ use tracing::{error, info, warn};
 pub mod api;
 pub mod cache;
 pub mod loader;
-/// Constants for plugin permissions.
+pub mod pdc;
+/// Constants for plugin permissions and dynamic permission provider hook.
 ///
 /// Plugins can request these permissions in their metadata to access specific
-/// host features.
+/// host features, or register a dynamic permission provider for players.
 pub mod permissions;
 mod reloading;
 mod unload;
@@ -64,7 +65,127 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Bump this whenever the public plugin API or any event layout changes in a way
 /// that makes old binary plugins incompatible.
-pub const PLUGIN_API_VERSION: u32 = 16;
+pub const PLUGIN_API_VERSION: u32 = 17;
+
+/// Bit flags for high-frequency events checked on hot paths before upgrading
+/// `Weak<Server>`, cloning `Arc<World>`, or constructing event payloads.
+#[derive(Clone, Copy, Debug)]
+#[repr(u64)]
+pub enum HotEvent {
+    BlockPhysics = 1 << 0,
+    BlockRedstone = 1 << 1,
+    BlockPistonExtend = 1 << 2,
+    BlockPistonRetract = 1 << 3,
+    InventoryMoveItem = 1 << 4,
+    PlayerMove = 1 << 5,
+    PacketReceived = 1 << 6,
+    PacketSent = 1 << 7,
+    JavaConnectionPacketReceived = 1 << 8,
+    JavaConnectionPacketSent = 1 << 9,
+    BedrockConnectionPacketReceived = 1 << 10,
+    BedrockConnectionPacketSent = 1 << 11,
+    BlockReceiveGame = 1 << 12,
+    FluidLevelChange = 1 << 13,
+    BlockFade = 1 << 14,
+    BlockFromTo = 1 << 15,
+    EntityRemove = 1 << 16,
+    EntityTargetLivingEntity = 1 << 17,
+    ArrowBodyCountChange = 1 << 18,
+}
+
+fn compute_hot_event_mask(handlers: &HandlerMap) -> u64 {
+    use crate::plugin::api::events::{
+        block::{
+            block_fade::BlockFadeEvent,
+            block_from_to::BlockFromToEvent,
+            block_physics::BlockPhysicsEvent,
+            block_piston::{BlockPistonExtendEvent, BlockPistonRetractEvent},
+            block_receive_game::BlockReceiveGameEvent,
+            block_redstone::BlockRedstoneEvent,
+            fluid_level_change::FluidLevelChangeEvent,
+        },
+        entity::{
+            arrow_body_count_change::ArrowBodyCountChangeEvent, entity_remove::EntityRemoveEvent,
+            entity_target_living_entity::EntityTargetLivingEntityEvent,
+        },
+        inventory::inventory_move_item::InventoryMoveItemEvent,
+        player::player_move::PlayerMoveEvent,
+        server::packet::{
+            BedrockConnectionPacketReceivedEvent, BedrockConnectionPacketSentEvent,
+            JavaConnectionPacketReceivedEvent, JavaConnectionPacketSentEvent, PacketReceivedEvent,
+            PacketSentEvent,
+        },
+    };
+
+    let entries = [
+        (HotEvent::BlockPhysics, BlockPhysicsEvent::get_name_static()),
+        (
+            HotEvent::BlockRedstone,
+            BlockRedstoneEvent::get_name_static(),
+        ),
+        (
+            HotEvent::BlockPistonExtend,
+            BlockPistonExtendEvent::get_name_static(),
+        ),
+        (
+            HotEvent::BlockPistonRetract,
+            BlockPistonRetractEvent::get_name_static(),
+        ),
+        (
+            HotEvent::InventoryMoveItem,
+            InventoryMoveItemEvent::get_name_static(),
+        ),
+        (HotEvent::PlayerMove, PlayerMoveEvent::get_name_static()),
+        (
+            HotEvent::PacketReceived,
+            PacketReceivedEvent::get_name_static(),
+        ),
+        (HotEvent::PacketSent, PacketSentEvent::get_name_static()),
+        (
+            HotEvent::JavaConnectionPacketReceived,
+            JavaConnectionPacketReceivedEvent::get_name_static(),
+        ),
+        (
+            HotEvent::JavaConnectionPacketSent,
+            JavaConnectionPacketSentEvent::get_name_static(),
+        ),
+        (
+            HotEvent::BedrockConnectionPacketReceived,
+            BedrockConnectionPacketReceivedEvent::get_name_static(),
+        ),
+        (
+            HotEvent::BedrockConnectionPacketSent,
+            BedrockConnectionPacketSentEvent::get_name_static(),
+        ),
+        (
+            HotEvent::BlockReceiveGame,
+            BlockReceiveGameEvent::get_name_static(),
+        ),
+        (
+            HotEvent::FluidLevelChange,
+            FluidLevelChangeEvent::get_name_static(),
+        ),
+        (HotEvent::BlockFade, BlockFadeEvent::get_name_static()),
+        (HotEvent::BlockFromTo, BlockFromToEvent::get_name_static()),
+        (HotEvent::EntityRemove, EntityRemoveEvent::get_name_static()),
+        (
+            HotEvent::EntityTargetLivingEntity,
+            EntityTargetLivingEntityEvent::get_name_static(),
+        ),
+        (
+            HotEvent::ArrowBodyCountChange,
+            ArrowBodyCountChangeEvent::get_name_static(),
+        ),
+    ];
+
+    let mut mask = 0u64;
+    for (flag, name) in entries {
+        if handlers.get(name).is_some_and(|list| !list.is_empty()) {
+            mask |= flag as u64;
+        }
+    }
+    mask
+}
 
 const PLUGIN_DIR: &str = "./plugins";
 // Older decisions were keyed by a declared name or a separate read of the path.
@@ -381,39 +502,120 @@ const RESERVED_NAMESPACES: [&str; 2] = ["minecraft", "pumpkin"];
 const HANDLER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDLER_DRAIN_POLL: Duration = Duration::from_millis(10);
 
+/// Priority order for registered plugin services (higher wins).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ServicePriority {
+    Lowest = 0,
+    Low = 1,
+    #[default]
+    Normal = 2,
+    High = 3,
+    Highest = 4,
+}
+
 /// A registered service and the plugin that registered it.
 pub(crate) struct Service {
     pub(crate) owner: String,
+    pub(crate) priority: ServicePriority,
     pub(crate) payload: Arc<dyn Payload>,
 }
 
-/// Services by name, plus replaced ones a holder may still use.
+/// Services by name with priority-ordered fallback providers, plus replaced ones a holder may still use.
 #[derive(Default)]
 pub(crate) struct Services {
-    active: HashMap<String, Service>,
+    /// Providers per service name, sorted descending by priority (last-registered wins ties).
+    providers: HashMap<String, Vec<Service>>,
     /// Off the map, still drained with their owner.
     replaced: Vec<Service>,
 }
 
 impl Services {
-    pub(crate) fn insert(&mut self, name: String, service: Service) {
+    fn prune_replaced(&mut self) {
         // Only our count left: owner still loaded, safe to drop
         // TODO: a holder with only a `Weak` can upgrade between this check and the drop
         self.replaced
             .retain(|old| Arc::strong_count(&old.payload) > 1);
-        // The same registration again retires nothing, its copy would never be pruned
-        let same = self.active.get(&name).is_some_and(|old| {
+    }
+
+    pub(crate) fn insert(&mut self, name: String, service: Service) {
+        self.prune_replaced();
+        let list = self.providers.entry(name).or_default();
+        // Re-registering the exact same instance by the same owner only updates priority/order
+        // without retiring a duplicate into `replaced`.
+        if let Some(pos) = list.iter().position(|old| {
             old.owner == service.owner && Arc::ptr_eq(&old.payload, &service.payload)
-        });
-        if let Some(old) = self.active.insert(name, service)
-            && !same
-        {
-            self.replaced.push(old);
+        }) {
+            list.remove(pos);
+        } else if let Some(pos) = list.iter().position(|old| old.owner == service.owner) {
+            // Same owner replacing its own provider for this service name.
+            self.replaced.push(list.remove(pos));
         }
+
+        // Insert ahead of any entry with <= priority so higher priority wins and later
+        // equal-priority registrations override earlier ones.
+        let insert_at = list
+            .iter()
+            .position(|existing| existing.priority <= service.priority)
+            .unwrap_or(list.len());
+        list.insert(insert_at, service);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_default(
+        &mut self,
+        name: String,
+        owner: String,
+        payload: Arc<dyn Payload>,
+    ) {
+        self.insert(
+            name,
+            Service {
+                owner,
+                priority: ServicePriority::Normal,
+                payload,
+            },
+        );
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn Payload>> {
-        self.active.get(name).map(|service| &service.payload)
+        self.providers
+            .get(name)
+            .and_then(|list| list.first())
+            .map(|service| &service.payload)
+    }
+
+    pub(crate) fn get_entry(&self, name: &str) -> Option<&Service> {
+        self.providers.get(name).and_then(|list| list.first())
+    }
+
+    pub(crate) fn has_owner(&self, name: &str, owner: &str) -> bool {
+        self.providers
+            .get(name)
+            .is_some_and(|list| list.iter().any(|service| service.owner == owner))
+    }
+
+    pub(crate) fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .providers
+            .iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub(crate) fn remove_owned(&mut self, name: &str, owner: &str) -> Option<Arc<dyn Payload>> {
+        let list = self.providers.get_mut(name)?;
+        let pos = list.iter().position(|service| service.owner == owner)?;
+        let removed = list.remove(pos);
+        if list.is_empty() {
+            self.providers.remove(name);
+        }
+        let payload = Arc::clone(&removed.payload);
+        self.replaced.push(removed);
+        self.prune_replaced();
+        Some(payload)
     }
 
     /// Takes every service `owner` registered, replaced ones included.
@@ -427,8 +629,11 @@ impl Services {
             }
             keep
         };
-        self.active.retain(|_, service| take(service));
-        self.replaced.retain(|service| take(service));
+        self.providers.retain(|_, list| {
+            list.retain(&mut take);
+            !list.is_empty()
+        });
+        self.replaced.retain(take);
         taken
     }
 }
@@ -556,6 +761,8 @@ pub struct PluginId {
     manager: u64,
 }
 
+type PermissionProviderEntry = (Option<String>, Arc<dyn permissions::PermissionProvider>);
+
 /// Core plugin management system
 #[repr(C)]
 pub struct PluginManager {
@@ -581,6 +788,13 @@ pub struct PluginManager {
     main_thread_id: ThreadId,
     /// Tells this manager's plugins from same-named ones of another manager
     id: u64,
+    /// Bitmask of `HotEvent` flags that currently have at least one listener.
+    hot_events: AtomicU64,
+    /// Serializes `hot_events` rebuilds so concurrent registrations cannot store stale masks.
+    hot_events_lock: SyncMutex<()>,
+    /// Optional dynamic player permission provider (e.g. a LuckPerms-like plugin),
+    /// paired with the registering plugin's name so unload always clears it.
+    permission_provider: ArcSwap<Option<PermissionProviderEntry>>,
 }
 
 /// Represents a successfully loaded plugin
@@ -664,6 +878,9 @@ impl PluginManager {
             hot_reload_enabled: AtomicBool::new(false),
             main_thread_id: std::thread::current().id(),
             id: NEXT_MANAGER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            hot_events: AtomicU64::new(0),
+            hot_events_lock: SyncMutex::new(()),
+            permission_provider: ArcSwap::from_pointee(None),
         }
     }
 
@@ -2275,7 +2492,73 @@ impl PluginManager {
             });
             Arc::new(new_handlers)
         });
+        self.refresh_hot_events();
         removed
+    }
+
+    fn refresh_hot_events(&self) {
+        let _guard = self
+            .hot_events_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let snapshot = self.handlers.load();
+        self.hot_events.store(
+            compute_hot_event_mask(&snapshot),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// Returns whether a high-frequency event currently has at least one listener.
+    #[inline]
+    #[must_use]
+    pub fn has_hot_event(&self, event: HotEvent) -> bool {
+        self.hot_events.load(std::sync::atomic::Ordering::Acquire) & (event as u64) != 0
+    }
+
+    /// Sets the dynamic player permission provider (e.g. a LuckPerms-like plugin).
+    ///
+    /// Pass `owner` as the registering plugin's name so unloading always clears it even if
+    /// [`PermissionProvider::owner`] returns `None`.
+    pub fn set_permission_provider(
+        &self,
+        owner: Option<String>,
+        provider: Arc<dyn permissions::PermissionProvider>,
+    ) {
+        let recorded_owner = owner.or_else(|| provider.owner().map(str::to_owned));
+        self.permission_provider
+            .store(Arc::new(Some((recorded_owner, provider))));
+    }
+
+    /// Clears the dynamic player permission provider if it matches `owner` (or unconditionally
+    /// when `owner` is `None`).
+    pub fn clear_permission_provider(&self, owner: Option<&str>) {
+        self.permission_provider.rcu(|current| {
+            let should_clear = match (current.as_ref(), owner) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some((recorded_owner, provider)), Some(target)) => {
+                    recorded_owner.as_deref() == Some(target) || provider.owner() == Some(target)
+                }
+            };
+            if should_clear {
+                Arc::new(None)
+            } else {
+                Arc::clone(current)
+            }
+        });
+    }
+
+    /// Queries the active dynamic player permission provider, if any.
+    #[must_use]
+    pub fn check_permission_provider(
+        &self,
+        player_uuid: &uuid::Uuid,
+        permission: &str,
+        player_op_level: pumpkin_util::PermissionLvl,
+    ) -> Option<bool> {
+        let guard = self.permission_provider.load();
+        let (_, provider) = guard.as_ref().as_ref()?;
+        provider.has_permission(player_uuid, permission, player_op_level)
     }
 
     /// Get all plugins that are currently loading
@@ -2399,6 +2682,7 @@ impl PluginManager {
                 .push(handler.clone());
             Arc::new(new_handlers)
         });
+        self.refresh_hot_events();
     }
 
     #[must_use]
@@ -2488,6 +2772,33 @@ impl PluginManager {
             }),
         );
         result.expect("blocking dispatch returned the event")
+    }
+
+    /// Runs handlers synchronously, constructing the event only when at least one listener exists.
+    /// Returns `None` without constructing the event when no handlers are registered.
+    #[expect(
+        clippy::expect_used,
+        reason = "The pinned future stores the event before returning."
+    )]
+    pub fn fire_blocking_lazy<E, F>(&self, server: &Arc<Server>, make_event: F) -> Option<E>
+    where
+        E: Payload + 'static,
+        F: FnOnce() -> E,
+    {
+        let snapshot = self.handlers.load();
+        let handlers = snapshot
+            .get(E::get_name_static())
+            .filter(|handlers| !handlers.is_empty())?;
+        let event = make_event();
+
+        let mut result = None;
+        Self::block_on_dispatch(
+            server,
+            pin!(async {
+                result = Some(Self::dispatch_event(server, event, handlers).await);
+            }),
+        );
+        Some(result.expect("blocking dispatch returned the event"))
     }
 
     fn block_on_dispatch(server: &Arc<Server>, dispatch: Pin<&mut dyn Future<Output = ()>>) {

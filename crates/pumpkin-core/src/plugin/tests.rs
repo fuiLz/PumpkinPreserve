@@ -138,11 +138,7 @@ fn service_under_two_names_is_drained_once() {
     let payload: Arc<dyn Payload> = Arc::new(TestService);
     let mut services = Services::default();
     for name in ["one", "two"] {
-        let service = Service {
-            owner: "p".to_string(),
-            payload: Arc::clone(&payload),
-        };
-        services.insert(name.to_string(), service);
+        services.insert_default(name.to_string(), "p".to_string(), Arc::clone(&payload));
     }
     drop(payload);
 
@@ -159,13 +155,130 @@ fn registering_a_service_again_retires_nothing() {
     let payload: Arc<dyn Payload> = Arc::new(TestService);
     let mut services = Services::default();
     for _ in 0..2 {
-        let service = Service {
-            owner: "p".to_string(),
-            payload: Arc::clone(&payload),
-        };
-        services.insert("one".to_string(), service);
+        services.insert_default("one".to_string(), "p".to_string(), Arc::clone(&payload));
     }
     assert!(services.replaced.is_empty());
+}
+
+#[test]
+fn service_priority_orders_providers_and_promotes_fallback_on_unload() {
+    let low_payload: Arc<dyn Payload> = Arc::new(TestService);
+    let high_payload: Arc<dyn Payload> = Arc::new(TestService);
+    let mut services = Services::default();
+    services.insert(
+        "economy".to_string(),
+        Service {
+            owner: "basic_econ".to_string(),
+            priority: ServicePriority::Low,
+            payload: Arc::clone(&low_payload),
+        },
+    );
+    services.insert(
+        "economy".to_string(),
+        Service {
+            owner: "premium_econ".to_string(),
+            priority: ServicePriority::High,
+            payload: Arc::clone(&high_payload),
+        },
+    );
+    assert_eq!(
+        services.get_entry("economy").map(|s| s.owner.as_str()),
+        Some("premium_econ")
+    );
+    assert_eq!(services.names(), vec!["economy".to_string()]);
+
+    let _ = services.take_owned("premium_econ");
+    assert_eq!(
+        services.get_entry("economy").map(|s| s.owner.as_str()),
+        Some("basic_econ")
+    );
+    assert!(
+        services
+            .get("economy")
+            .is_some_and(|p| Arc::ptr_eq(p, &low_payload))
+    );
+}
+
+struct StubPermissionProvider {
+    owner: &'static str,
+    decision: Option<bool>,
+}
+
+impl permissions::PermissionProvider for StubPermissionProvider {
+    fn owner(&self) -> Option<&str> {
+        Some(self.owner)
+    }
+
+    fn has_permission(
+        &self,
+        _player_uuid: &uuid::Uuid,
+        _permission: &str,
+        _player_op_level: pumpkin_util::PermissionLvl,
+    ) -> Option<bool> {
+        self.decision
+    }
+}
+
+struct OwnerlessProvider;
+
+impl permissions::PermissionProvider for OwnerlessProvider {
+    fn has_permission(
+        &self,
+        _player_uuid: &uuid::Uuid,
+        _permission: &str,
+        _player_op_level: pumpkin_util::PermissionLvl,
+    ) -> Option<bool> {
+        Some(false)
+    }
+}
+
+#[test]
+fn permission_provider_overrides_and_clears_only_for_owner() {
+    let manager = PluginManager::default();
+    let uuid = uuid::Uuid::nil();
+    assert_eq!(
+        manager.check_permission_provider(&uuid, "test:node", pumpkin_util::PermissionLvl::Zero),
+        None
+    );
+
+    manager.set_permission_provider(
+        Some("luckperms_mock".to_string()),
+        Arc::new(StubPermissionProvider {
+            owner: "luckperms_mock",
+            decision: Some(true),
+        }),
+    );
+    assert_eq!(
+        manager.check_permission_provider(&uuid, "test:node", pumpkin_util::PermissionLvl::Zero),
+        Some(true)
+    );
+
+    manager.clear_permission_provider(Some("other_plugin"));
+    assert_eq!(
+        manager.check_permission_provider(&uuid, "test:node", pumpkin_util::PermissionLvl::Zero),
+        Some(true)
+    );
+
+    manager.clear_permission_provider(Some("luckperms_mock"));
+    assert_eq!(
+        manager.check_permission_provider(&uuid, "test:node", pumpkin_util::PermissionLvl::Zero),
+        None
+    );
+
+    // Provider whose trait `owner()` returns `None` is still cleared by its recorded owner.
+    manager.set_permission_provider(
+        Some("owner_plugin".to_string()),
+        Arc::new(OwnerlessProvider),
+    );
+    assert_eq!(
+        manager.check_permission_provider(&uuid, "test:node", pumpkin_util::PermissionLvl::Zero),
+        Some(false)
+    );
+    manager.clear_permission_provider(Some("owner_plugin"));
+    assert_eq!(
+        manager.check_permission_provider(&uuid, "test:node", pumpkin_util::PermissionLvl::Zero),
+        None
+    );
 }
 
 /// Waits on initializations that name a plugin of manager `id`.
@@ -1336,4 +1449,67 @@ async fn topological_sort_skips_only_the_broken_plugin() {
             "Plugin Broken depends on missing plugin: NotInstalled".to_string()
         )]
     );
+}
+
+struct NoopDynHandler(&'static str);
+
+impl DynEventHandler for NoopDynHandler {
+    fn handle_dyn<'a>(
+        &'a self,
+        _server: &'a Arc<Server>,
+        _event: QueuedEvent,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn is_blocking(&self) -> bool {
+        true
+    }
+
+    fn get_priority(&self) -> &EventPriority {
+        &EventPriority::Normal
+    }
+
+    fn source(&self) -> Option<&str> {
+        Some(self.0)
+    }
+}
+
+#[test]
+fn hot_event_mask_tracks_register_and_unregister() {
+    let manager = PluginManager::default();
+    assert!(!manager.has_hot_event(HotEvent::BlockRedstone));
+
+    let first: Arc<dyn DynEventHandler> = Arc::new(NoopDynHandler("plugin_a"));
+    let second: Arc<dyn DynEventHandler> = Arc::new(NoopDynHandler("plugin_b"));
+    manager.register_dyn("BlockRedstoneEvent", &first);
+    assert!(manager.has_hot_event(HotEvent::BlockRedstone));
+    assert!(!manager.has_hot_event(HotEvent::BlockPhysics));
+
+    manager.register_dyn("BlockRedstoneEvent", &second);
+    let _ = manager.unregister_handlers("plugin_a");
+    assert!(manager.has_hot_event(HotEvent::BlockRedstone));
+
+    let _ = manager.unregister_handlers("plugin_b");
+    assert!(!manager.has_hot_event(HotEvent::BlockRedstone));
+
+    let hot_cases = [
+        ("BlockReceiveGameEvent", HotEvent::BlockReceiveGame),
+        ("FluidLevelChangeEvent", HotEvent::FluidLevelChange),
+        ("BlockFadeEvent", HotEvent::BlockFade),
+        ("BlockFromToEvent", HotEvent::BlockFromTo),
+        ("EntityRemoveEvent", HotEvent::EntityRemove),
+        (
+            "EntityTargetLivingEntityEvent",
+            HotEvent::EntityTargetLivingEntity,
+        ),
+        ("ArrowBodyCountChangeEvent", HotEvent::ArrowBodyCountChange),
+    ];
+    for (event_name, flag) in hot_cases {
+        assert!(!manager.has_hot_event(flag), "{event_name} initially set");
+        manager.register_dyn(event_name, &first);
+        assert!(manager.has_hot_event(flag), "{event_name} not set");
+        let _ = manager.unregister_handlers("plugin_a");
+        assert!(!manager.has_hot_event(flag), "{event_name} not cleared");
+    }
 }
