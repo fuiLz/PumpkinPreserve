@@ -120,7 +120,7 @@ async fn late_peaceful_despawns_wither_before_explosion() -> Result<(), Box<dyn 
     assert_eq!(world.level_info.load().difficulty, Difficulty::Peaceful);
     assert_eq!(wither.get_invulnerable_ticks(), 1);
     assert_eq!(entity.tick_count.load(Relaxed), 1);
-    assert!(entity.removal_reason.load() == Some(RemovalReason::Discarded));
+    assert_eq!(entity.removal_reason.load(), Some(RemovalReason::Discarded));
     assert!(world.get_entity_by_id(entity.entity_id).is_none());
 
     Ok(())

@@ -343,6 +343,17 @@ impl Mob for SheepEntity {
     }
 
     fn on_eating_grass(&self) {
+        if let Some(server) = self.get_entity().world.load().server.upgrade()
+            && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                crate::plugin::api::events::entity::sheep_regrow_wool::SheepRegrowWoolEvent {
+                    entity_id: self.get_entity().entity_id,
+                    cancelled: false,
+                }
+            })
+            && event.cancelled
+        {
+            return;
+        }
         self.set_sheared(false);
         if self.can_age_up() {
             self.age_up(60, false);

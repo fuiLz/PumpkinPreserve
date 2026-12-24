@@ -332,6 +332,43 @@ impl EntityBase for PaintingEntity {
         {
             return false;
         }
+        if let Some(server) = self.entity.world.load().server.upgrade() {
+            let world = self.entity.world.load();
+            if server
+                .plugin_manager
+                .has_handlers::<crate::plugin::api::events::hanging::hanging_break_by_entity::HangingBreakByEntityEvent>()
+                && let Some(remover_id) = cause.map(|c| c.get_entity().entity_id)
+                && let (Some(entity_arc), Some(remover_arc)) = (
+                    world.get_entity_by_id(self.entity.entity_id),
+                    world.get_entity_by_id(remover_id),
+                )
+                && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                    crate::plugin::api::events::hanging::hanging_break_by_entity::HangingBreakByEntityEvent::new(
+                        entity_arc,
+                        remover_arc,
+                    )
+                })
+                && event.cancelled
+            {
+                return false;
+            }
+            if server
+                .plugin_manager
+                .has_handlers::<crate::plugin::api::events::hanging::hanging_break::HangingBreakEvent>()
+                && let Some(entity_arc) = world.get_entity_by_id(self.entity.entity_id)
+                && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                    let remover_arc = cause
+                        .and_then(|c| world.get_entity_by_id(c.get_entity().entity_id));
+                    crate::plugin::api::events::hanging::hanging_break::HangingBreakEvent::new(
+                        entity_arc,
+                        remover_arc,
+                    )
+                })
+                && event.cancelled
+            {
+                return false;
+            }
+        }
         if super::kill_with_damage(self, &self.last_damage, cause) {
             self.drop_painting(cause);
         }

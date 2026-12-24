@@ -497,8 +497,12 @@ impl Goal for EvokerAttackSpellGoal {
     }
 
     fn start(&mut self, mob: &dyn Mob) {
-        self.warmup_delay = self.get_tick_count(20);
         if let Some(evoker) = self.evoker.upgrade() {
+            if fire_spell_cast_cancelled(&evoker, "fangs") {
+                self.warmup_delay = 0;
+                return;
+            }
+            self.warmup_delay = self.get_tick_count(20);
             evoker.set_spell_casting_time(40);
             let age = evoker
                 .mob_entity
@@ -632,8 +636,12 @@ impl Goal for EvokerSummonSpellGoal {
     }
 
     fn start(&mut self, mob: &dyn Mob) {
-        self.warmup_delay = self.get_tick_count(20);
         if let Some(evoker) = self.evoker.upgrade() {
+            if fire_spell_cast_cancelled(&evoker, "summon_vex") {
+                self.warmup_delay = 0;
+                return;
+            }
+            self.warmup_delay = self.get_tick_count(20);
             evoker.set_spell_casting_time(100);
             let age = evoker
                 .mob_entity
@@ -779,8 +787,12 @@ impl Goal for EvokerWololoSpellGoal {
     }
 
     fn start(&mut self, mob: &dyn Mob) {
-        self.warmup_delay = self.get_tick_count(40);
         if let Some(evoker) = self.evoker.upgrade() {
+            if fire_spell_cast_cancelled(&evoker, "wololo") {
+                self.warmup_delay = 0;
+                return;
+            }
+            self.warmup_delay = self.get_tick_count(40);
             evoker.set_spell_casting_time(60);
             let age = evoker
                 .mob_entity
@@ -813,7 +825,39 @@ impl Goal for EvokerWololoSpellGoal {
         if let Some(target) = evoker.wololo_target()
             && let Some(sheep) = target.cast_any().downcast_ref::<SheepEntity>()
         {
-            sheep.set_color(DyeColor::Red as u8);
+            let mut dye_color = DyeColor::Red as u8;
+            if let Some(server) = sheep.get_entity().world.load().server.upgrade()
+                && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                    crate::plugin::api::events::entity::sheep_dye_wool::SheepDyeWoolEvent {
+                        entity_id: sheep.get_entity().entity_id,
+                        dye_color,
+                        player_id: None,
+                        cancelled: false,
+                    }
+                })
+            {
+                if event.cancelled {
+                    return;
+                }
+                dye_color = event.dye_color;
+            }
+            sheep.set_color(dye_color);
         }
     }
+}
+
+fn fire_spell_cast_cancelled(evoker: &EvokerEntity, spell: &str) -> bool {
+    let entity = &evoker.mob_entity.living_entity.entity;
+    entity.world.load().server.upgrade().is_some_and(|server| {
+        server
+            .plugin_manager
+            .fire_blocking_lazy(&server, || {
+                crate::plugin::api::events::entity::entity_spell_cast::EntitySpellCastEvent {
+                    entity_id: entity.entity_id,
+                    spell: spell.to_owned(),
+                    cancelled: false,
+                }
+            })
+            .is_some_and(|event| event.cancelled)
+    })
 }

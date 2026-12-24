@@ -36,6 +36,21 @@ fn melts_into(block: &Block) -> BlockStateId {
 }
 
 fn melt(world: &Arc<World>, block: &Block, position: &BlockPos) {
+    if let Some(server) = world.server.upgrade()
+        && server
+            .plugin_manager
+            .has_hot_event(crate::plugin::HotEvent::BlockFade)
+        && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+            crate::plugin::api::events::block::block_fade::BlockFadeEvent::new(
+                world.clone(),
+                *position,
+                Block::from_id(block.id),
+            )
+        })
+        && event.cancelled
+    {
+        return;
+    }
     if block == &Block::BRITTLE_ICE {
         world.break_block(
             position,

@@ -6278,6 +6278,20 @@ impl World {
         let registered = self.get_entity_by_id(entity.get_entity().entity_id);
         let entity = registered.as_deref().unwrap_or(entity);
         let base_entity = entity.get_entity();
+        if let Some(server) = self.server.upgrade()
+            && server
+                .plugin_manager
+                .has_hot_event(crate::plugin::HotEvent::EntityRemove)
+            && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                crate::plugin::api::events::entity::entity_remove::EntityRemoveEvent::new(
+                    base_entity.entity_id,
+                    format!("{reason:?}"),
+                )
+            })
+            && event.cancelled
+        {
+            return false;
+        }
         if base_entity
             .removal_reason
             .compare_exchange(None, Some(reason))
@@ -7884,12 +7898,19 @@ impl World {
     where
         E: crate::plugin::api::events::Payload + crate::plugin::api::events::Cancellable + 'static,
     {
-        // TODO: skip the state reads when no handler listens; this runs on every fluid spread.
+        let server = self.server.upgrade();
+        let has_handlers = server
+            .as_ref()
+            .is_some_and(|s| s.plugin_manager.has_handlers::<E>());
+        if !has_handlers {
+            // Preserve the block-identity guard without doing a second read or dispatching.
+            return (self.get_block(position) == block).then_some(event);
+        }
         let state_id = self.get_block_state_id(position);
         if Block::from_state_id(state_id) != block {
             return None;
         }
-        if let Some(server) = self.server.upgrade() {
+        if let Some(server) = server {
             event = server.plugin_manager.fire_blocking(&server, event);
         }
         (!event.cancelled() && self.get_block_state_id(position) == state_id).then_some(event)

@@ -65,6 +65,9 @@ impl ItemBehaviour for MapItem {
             pos.z,
             0, // Default scale
         );
+        let _ = server.plugin_manager.fire_blocking_lazy(&server, || {
+            crate::plugin::api::events::server::map_initialize::MapInitializeEvent::new(map_id)
+        });
 
         let mut filled_map = ItemStack::new(1, &Item::FILLED_MAP);
         filled_map.patch.push((

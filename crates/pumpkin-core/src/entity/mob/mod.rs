@@ -1020,6 +1020,22 @@ impl MobEntity {
 
     /// Updates the target used by this mob's AI. Call outside the Brain lock.
     pub fn set_target(&self, target: Option<Arc<dyn EntityBase>>) {
+        if let Some(server) = self.living_entity.entity.world.load().server.upgrade()
+            && server
+                .plugin_manager
+                .has_hot_event(crate::plugin::HotEvent::EntityTargetLivingEntity)
+            && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                crate::plugin::api::events::entity::entity_target_living_entity::EntityTargetLivingEntityEvent {
+                    entity_id: self.living_entity.entity.entity_id,
+                    target_id: target.as_ref().map(|t| t.get_entity().entity_id),
+                    reason: "ai".to_owned(),
+                    cancelled: false,
+                }
+            })
+            && event.cancelled
+        {
+            return;
+        }
         if self.brain_attack_target_filter.is_some() {
             self.set_brain_target_if(
                 target,

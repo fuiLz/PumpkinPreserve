@@ -109,17 +109,37 @@ impl BatEntity {
                 })
                 .is_some()
             {
+                if self.fire_toggle_sleep(world, true) {
+                    return;
+                }
                 self.set_roosting(false);
                 if !is_silent {
                     world.sync_world_event(WorldEvent::SoundBatLiftoff, entity.block_pos.load(), 0);
                 }
             }
         } else {
+            if self.fire_toggle_sleep(world, true) {
+                return;
+            }
             self.set_roosting(false);
             if !is_silent {
                 world.sync_world_event(WorldEvent::SoundBatLiftoff, entity.block_pos.load(), 0);
             }
         }
+    }
+
+    fn fire_toggle_sleep(&self, world: &World, is_awake: bool) -> bool {
+        world.server.upgrade().is_some_and(|server| {
+            server
+                .plugin_manager
+                .fire_blocking_lazy(&server, || {
+                    crate::plugin::api::events::entity::bat_toggle_sleep::BatToggleSleepEvent::new(
+                        self.mob_entity.living_entity.entity.entity_id,
+                        is_awake,
+                    )
+                })
+                .is_some_and(|event| event.cancelled)
+        })
     }
 
     fn tick_flying(&self, world: &World, above_pos: &BlockPos, pos: &Vector3<f64>) {
@@ -193,7 +213,10 @@ impl BatEntity {
 
         entity.yaw.store(old_yaw + yaw_diff);
 
-        if rng.random_range(0u32..100) == 0 && world.get_block_state(above_pos).is_solid_block() {
+        if rng.random_range(0u32..100) == 0
+            && world.get_block_state(above_pos).is_solid_block()
+            && !self.fire_toggle_sleep(world, false)
+        {
             self.set_roosting(true);
         }
     }
@@ -294,7 +317,7 @@ impl Mob for BatEntity {
         if self.get_entity().is_invulnerable_to(&damage_type, cause) {
             return false;
         }
-        if self.is_roosting() {
+        if self.is_roosting() && !self.fire_toggle_sleep(&self.get_entity().world.load(), true) {
             self.set_roosting(false);
         }
         true

@@ -531,14 +531,31 @@ impl VillagerEntity {
     }
 
     pub fn set_villager_data(&self, data: VillagerData) {
-        let old_profession = {
+        let old_profession = self
+            .villager_data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .profession;
+        if old_profession != data.profession
+            && let Some(server) = self.get_entity().world.load().server.upgrade()
+            && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                crate::plugin::api::events::entity::villager_career_change::VillagerCareerChangeEvent {
+                    entity_id: self.get_entity().entity_id,
+                    profession: format!("{:?}", data.profession_enum()),
+                    reason: "set_villager_data".to_owned(),
+                    cancelled: false,
+                }
+            })
+            && event.cancelled
+        {
+            return;
+        }
+        {
             let mut villager_data = self
                 .villager_data
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let old_profession = villager_data.profession;
             *villager_data = data;
-            old_profession
         };
         let bedrock_metadata = Self::bedrock_metadata(data, self.xp.load(Ordering::Relaxed));
         self.get_entity()
@@ -701,6 +718,35 @@ impl VillagerEntity {
             }
         }
 
+        let offers_guard = self
+            .offers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base_index = offers_guard.len() as i32;
+        drop(offers_guard);
+        if let Some(server) = self.get_entity().world.load().server.upgrade()
+            && server
+                .plugin_manager
+                .has_handlers::<crate::plugin::api::events::entity::villager_acquire_trade::VillagerAcquireTradeEvent>()
+        {
+            new_offers.retain({
+                let mut offset = 0i32;
+                move |_| {
+                    let recipe_index = base_index + offset;
+                    offset += 1;
+                    !server
+                        .plugin_manager
+                        .fire_blocking_lazy(&server, || {
+                            crate::plugin::api::events::entity::villager_acquire_trade::VillagerAcquireTradeEvent {
+                                entity_id: self.get_entity().entity_id,
+                                recipe_index,
+                                cancelled: false,
+                            }
+                        })
+                        .is_some_and(|event| event.cancelled)
+                }
+            });
+        }
         self.offers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -937,6 +983,19 @@ impl VillagerEntity {
     }
 
     pub fn restock(&self, game_time: i64) {
+        let restock_quantity = self.restocks_today.load(Ordering::Relaxed) + 1;
+        if let Some(server) = self.get_entity().world.load().server.upgrade()
+            && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                crate::plugin::api::events::entity::villager_replenish_trade::VillagerReplenishTradeEvent {
+                    entity_id: self.get_entity().entity_id,
+                    restock_quantity,
+                    cancelled: false,
+                }
+            })
+            && event.cancelled
+        {
+            return;
+        }
         self.update_demand();
         {
             let mut offers = self

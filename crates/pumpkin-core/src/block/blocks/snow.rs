@@ -48,6 +48,21 @@ impl BlockBehaviour for LayeredSnowBlock {
         // Snow layers melt when lit by block light above level 11,
         // e.g. from a nearby torch.
         if args.world.get_block_light_level(args.position).unwrap_or(0) > 11 {
+            if let Some(server) = args.world.server.upgrade()
+                && server
+                    .plugin_manager
+                    .has_hot_event(crate::plugin::HotEvent::BlockFade)
+                && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                    crate::plugin::api::events::block::block_fade::BlockFadeEvent::new(
+                        args.world.clone(),
+                        *args.position,
+                        Block::from_id(args.block.id),
+                    )
+                })
+                && event.cancelled
+            {
+                return;
+            }
             args.world
                 .break_block(args.position, None, BlockFlags::NOTIFY_ALL);
         }

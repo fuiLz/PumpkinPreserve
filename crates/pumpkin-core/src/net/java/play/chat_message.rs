@@ -50,20 +50,45 @@ impl JavaClient {
             );
 
             'after: {
-                info!("<chat> {}: {}", gameprofile.name, event.message);
-
                 let config = &server.advanced_config;
 
-                let message = match seasonal_events::modify_chat_message(&event.message, config) {
-                    Some(m) => m,
-                    None => event.message.clone(),
-                };
+                let initial_message =
+                    match seasonal_events::modify_chat_message(&event.message, config) {
+                        Some(m) => m,
+                        None => event.message.clone(),
+                    };
 
-                let decorated_message = TextComponent::chat_decorated(
+                let mut decorated_message = TextComponent::chat_decorated(
                     &config.chat.format,
                     &gameprofile.name,
-                    &message,
+                    &initial_message,
                 );
+                let mut message = initial_message;
+
+                if server
+                    .plugin_manager
+                    .has_handlers::<crate::plugin::api::events::player::async_player_chat::AsyncPlayerChatEvent>()
+                {
+                    let async_event = server
+                        .plugin_manager
+                        .fire(
+                            server,
+                            crate::plugin::api::events::player::async_player_chat::AsyncPlayerChatEvent {
+                                player: player.clone(),
+                                message,
+                                format: decorated_message,
+                                cancelled: false,
+                            },
+                        )
+                        .await;
+                    if async_event.cancelled {
+                        return;
+                    }
+                    message = async_event.message;
+                    decorated_message = async_event.format;
+                }
+
+                info!("<chat> {}: {}", gameprofile.name, message);
 
                 if server.basic_config.allow_chat_reports {
                     player.world().broadcast_secure_player_chat(player, &chat_message, &decorated_message);

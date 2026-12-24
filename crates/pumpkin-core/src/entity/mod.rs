@@ -1606,7 +1606,7 @@ pub enum Teleported {
     ToWorld(Arc<dyn EntityBase>),
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RemovalReason {
     Killed,
     Discarded,
@@ -4280,6 +4280,52 @@ impl Entity {
         }
     }
 
+    fn is_portal_entry_cancelled(
+        &self,
+        world: &World,
+        caller: &dyn EntityBase,
+        pos: BlockPos,
+    ) -> bool {
+        let Some(server) = world.server.upgrade() else {
+            return false;
+        };
+        if server
+            .plugin_manager
+            .has_handlers::<crate::plugin::api::events::entity::entity_portal_enter::EntityPortalEnterEvent>()
+            && server
+                .plugin_manager
+                .fire_blocking_lazy(&server, || {
+                    crate::plugin::api::events::entity::entity_portal_enter::EntityPortalEnterEvent::new(
+                        self.entity_id,
+                        pos,
+                    )
+                })
+                .is_some_and(|event| event.cancelled)
+        {
+            return true;
+        }
+        if let Some(player) = caller.get_player()
+            && server
+                .plugin_manager
+                .has_handlers::<crate::plugin::api::events::player::player_portal::PlayerPortalEvent>()
+            && let Some(player_arc) = world.get_player_by_uuid(player.gameprofile.id)
+            && server
+                .plugin_manager
+                .fire_blocking_lazy(&server, || {
+                    crate::plugin::api::events::player::player_portal::PlayerPortalEvent {
+                        player: player_arc,
+                        from_pos: pos,
+                        to_pos: None,
+                        cancelled: false,
+                    }
+                })
+                .is_some_and(|event| event.cancelled)
+        {
+            return true;
+        }
+        false
+    }
+
     fn prepare_end_platform(&self, world: &Arc<World>, position: Vector3<f64>) -> bool {
         // A plugin can protect part of the platform without blocking the landing.
         crate::world::portal::end::EndPortal::create_platform(world)
@@ -4481,6 +4527,9 @@ impl Entity {
         // credits for a player who has not seen them, before any cooldown. A Nether
         // portal in the End does not.
         let world = self.world.load();
+        if self.is_portal_entry_cancelled(&world, caller, pos) {
+            return false;
+        }
         if world.dimension == Dimension::THE_END
             && portal_type == PortalType::End
             && let Some(player) = caller.get_player()
@@ -8526,7 +8575,10 @@ mod cross_dimension_teleport_tests {
 
         vex.teleport(dest, Some(90.0), Some(15.0), end_world.clone());
 
-        assert!(vex.get_entity().removal_reason.load() == Some(RemovalReason::ChangedDimension));
+        assert_eq!(
+            vex.get_entity().removal_reason.load(),
+            Some(RemovalReason::ChangedDimension)
+        );
         assert!(overworld.get_entity_by_uuid(vex_uuid).is_none());
         let new_vex = end_world
             .get_entity_by_uuid(vex_uuid)
@@ -8710,8 +8762,9 @@ mod cross_dimension_teleport_tests {
             (&passenger, passenger_uuid),
             (&nested, nested_uuid),
         ] {
-            assert!(
-                old.get_entity().removal_reason.load() == Some(RemovalReason::ChangedDimension)
+            assert_eq!(
+                old.get_entity().removal_reason.load(),
+                Some(RemovalReason::ChangedDimension)
             );
             assert!(overworld.get_entity_by_uuid(uuid).is_none());
             let transferred = end_world
@@ -8733,8 +8786,9 @@ mod cross_dimension_teleport_tests {
         assert!(new_nested.get_entity().has_vehicle());
 
         new_nested.teleport(start, None, None, overworld.clone());
-        assert!(
-            new_nested.get_entity().removal_reason.load() == Some(RemovalReason::ChangedDimension)
+        assert_eq!(
+            new_nested.get_entity().removal_reason.load(),
+            Some(RemovalReason::ChangedDimension)
         );
         assert!(end_world.get_entity_by_uuid(nested_uuid).is_none());
         let returned_nested = overworld

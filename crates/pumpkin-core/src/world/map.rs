@@ -808,6 +808,9 @@ pub fn create_exploration_map(
     data.render_biome_preview(world);
     data.add_target_decoration(target, decoration_id);
     drop(data);
+    let _ = server.plugin_manager.fire_blocking_lazy(&server, || {
+        crate::plugin::api::events::server::map_initialize::MapInitializeEvent::new(map_id)
+    });
     Some(map_id)
 }
 
@@ -876,6 +879,15 @@ pub fn resolve_map_post_processing(
         .patch
         .retain(|(id, _)| *id != DataComponent::MapPostProcessing);
     stack.set_data_component(MapIdImpl { id: new_id });
+    if let Some(world) = server.worlds.load().first()
+        && let Some(server_arc) = world.server.upgrade()
+    {
+        let _ = server_arc
+            .plugin_manager
+            .fire_blocking_lazy(&server_arc, || {
+                crate::plugin::api::events::server::map_initialize::MapInitializeEvent::new(new_id)
+            });
+    }
     true
 }
 

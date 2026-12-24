@@ -47,103 +47,14 @@ impl ItemBehaviour for HangingEntityItem {
     ) -> BlockActionResult {
         let world = player.world();
         let target_pos = location.offset(face.to_offset());
-        let pos = Vector3::new(
-            f64::from(target_pos.0.x) + 0.5,
-            f64::from(target_pos.0.y) + 0.5,
-            f64::from(target_pos.0.z) + 0.5,
-        );
 
-        if item.item.id == Item::PAINTING.id {
-            if face == BlockDirection::Up || face == BlockDirection::Down {
-                return BlockActionResult::Fail;
-            }
-
-            let variant = if let Some(comp) = item.get_data_component::<PaintingVariantImpl>() {
-                if let Some(v) = PaintingVariant::from_name(&comp.value) {
-                    if !PaintingEntity::painting_fits(&world, location, face, v) {
-                        return BlockActionResult::Consume;
-                    }
-                    v
-                } else {
-                    return BlockActionResult::Consume;
-                }
-            } else {
-                let Some(v) = PaintingEntity::choose_variant(&world, location, face) else {
-                    return BlockActionResult::Consume;
-                };
-                v
-            };
-
-            let spawn_pos = PaintingEntity::calculate_center_pos(
-                location,
-                face,
-                variant.width(),
-                variant.height(),
-            );
-            let entity = Entity::new(world.clone(), spawn_pos, &EntityType::PAINTING);
-            entity
-                .data
-                .store(i32::from(face.to_index()), Ordering::Relaxed);
-            let painting = Arc::new(PaintingEntity::new_with_variant(entity, variant));
-            crate::item::items::spawn_egg::apply_entity_variant(
-                item,
-                painting.as_ref(),
-                Some(player),
-            );
-            world.play_sound(
-                Sound::EntityPaintingPlace,
-                SoundCategory::Blocks,
-                &spawn_pos,
-            );
-            world.emit_game_event(GameEvent::EntityPlace.name(), spawn_pos);
-            world.spawn_entity(painting);
+        let result = if item.item.id == Item::PAINTING.id {
+            place_painting(item, player, &world, location, face)
         } else {
-            if !world.is_in_build_limit(target_pos) {
-                return BlockActionResult::Fail;
-            }
-            let (support_block, support_state) = world.get_block_and_state(&location);
-            let is_diode = face.is_horizontal()
-                && (support_block == &Block::REPEATER || support_block == &Block::COMPARATOR);
-            if !support_state.is_side_solid(face) && !support_state.is_solid() && !is_diode {
-                return BlockActionResult::Consume;
-            }
-
-            let entity_type = if item.item.id == Item::GLOW_ITEM_FRAME.id {
-                &EntityType::GLOW_ITEM_FRAME
-            } else {
-                &EntityType::ITEM_FRAME
-            };
-
-            let frame_pos = pos.sub(
-                &face
-                    .to_offset()
-                    .to_f64()
-                    .multiply(0.46875, 0.46875, 0.46875),
-            );
-            let offset = face.to_offset().to_f64();
-            let half_size = Vector3::new(
-                if offset.x == 0.0 { 0.375 } else { 0.031_25 },
-                if offset.y == 0.0 { 0.375 } else { 0.031_25 },
-                if offset.z == 0.0 { 0.375 } else { 0.031_25 },
-            );
-            let pop_box = BoundingBox::new(frame_pos.sub(&half_size), frame_pos.add(&half_size));
-            if !world
-                .worldborder
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .no_border_collision(frame_pos.x, frame_pos.z, &pop_box)
-            {
-                return BlockActionResult::Consume;
-            }
-            let entity = Entity::new(world.clone(), frame_pos, entity_type);
-            let frame = ItemFrameEntity::new(entity);
-            crate::item::items::spawn_egg::apply_entity_variant(item, &frame, Some(player));
-            frame.set_facing(face);
-            let sound = frame.get_place_sound();
-            let frame_arc = Arc::new(frame);
-            world.play_sound(sound, SoundCategory::Blocks, &frame_pos);
-            world.emit_game_event(GameEvent::EntityPlace.name(), frame_pos);
-            world.spawn_entity(frame_arc);
+            place_item_frame(item, player, &world, location, target_pos, face)
+        };
+        if result != BlockActionResult::Success {
+            return result;
         }
         item.decrement_unless_creative(player.gamemode.load(), 1);
         BlockActionResult::Success
@@ -152,4 +63,144 @@ impl ItemBehaviour for HangingEntityItem {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+fn place_painting(
+    item: &ItemStack,
+    player: &Player,
+    world: &Arc<crate::world::World>,
+    location: BlockPos,
+    face: BlockDirection,
+) -> BlockActionResult {
+    if face == BlockDirection::Up || face == BlockDirection::Down {
+        return BlockActionResult::Fail;
+    }
+
+    let variant = if let Some(comp) = item.get_data_component::<PaintingVariantImpl>() {
+        if let Some(v) = PaintingVariant::from_name(&comp.value) {
+            if !PaintingEntity::painting_fits(world, location, face, v) {
+                return BlockActionResult::Consume;
+            }
+            v
+        } else {
+            return BlockActionResult::Consume;
+        }
+    } else {
+        let Some(v) = PaintingEntity::choose_variant(world, location, face) else {
+            return BlockActionResult::Consume;
+        };
+        v
+    };
+
+    let spawn_pos =
+        PaintingEntity::calculate_center_pos(location, face, variant.width(), variant.height());
+    let entity = Entity::new(world.clone(), spawn_pos, &EntityType::PAINTING);
+    entity
+        .data
+        .store(i32::from(face.to_index()), Ordering::Relaxed);
+    let painting = Arc::new(PaintingEntity::new_with_variant(entity, variant));
+    crate::item::items::spawn_egg::apply_entity_variant(item, painting.as_ref(), Some(player));
+    if is_hanging_place_cancelled(world, painting.clone(), player.entity_id(), location, face) {
+        return BlockActionResult::Fail;
+    }
+    world.play_sound(
+        Sound::EntityPaintingPlace,
+        SoundCategory::Blocks,
+        &spawn_pos,
+    );
+    world.emit_game_event(GameEvent::EntityPlace.name(), spawn_pos);
+    world.spawn_entity(painting);
+    BlockActionResult::Success
+}
+
+fn place_item_frame(
+    item: &ItemStack,
+    player: &Player,
+    world: &Arc<crate::world::World>,
+    location: BlockPos,
+    target_pos: BlockPos,
+    face: BlockDirection,
+) -> BlockActionResult {
+    if !world.is_in_build_limit(target_pos) {
+        return BlockActionResult::Fail;
+    }
+    let (support_block, support_state) = world.get_block_and_state(&location);
+    let is_diode = face.is_horizontal()
+        && (support_block == &Block::REPEATER || support_block == &Block::COMPARATOR);
+    if !support_state.is_side_solid(face) && !support_state.is_solid() && !is_diode {
+        return BlockActionResult::Consume;
+    }
+
+    let pos = Vector3::new(
+        f64::from(target_pos.0.x) + 0.5,
+        f64::from(target_pos.0.y) + 0.5,
+        f64::from(target_pos.0.z) + 0.5,
+    );
+    let entity_type = if item.item.id == Item::GLOW_ITEM_FRAME.id {
+        &EntityType::GLOW_ITEM_FRAME
+    } else {
+        &EntityType::ITEM_FRAME
+    };
+
+    let frame_pos = pos.sub(
+        &face
+            .to_offset()
+            .to_f64()
+            .multiply(0.46875, 0.46875, 0.46875),
+    );
+    let offset = face.to_offset().to_f64();
+    let half_size = Vector3::new(
+        if offset.x == 0.0 { 0.375 } else { 0.031_25 },
+        if offset.y == 0.0 { 0.375 } else { 0.031_25 },
+        if offset.z == 0.0 { 0.375 } else { 0.031_25 },
+    );
+    let pop_box = BoundingBox::new(frame_pos.sub(&half_size), frame_pos.add(&half_size));
+    if !world
+        .worldborder
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .no_border_collision(frame_pos.x, frame_pos.z, &pop_box)
+    {
+        return BlockActionResult::Consume;
+    }
+    let entity = Entity::new(world.clone(), frame_pos, entity_type);
+    let frame = ItemFrameEntity::new(entity);
+    crate::item::items::spawn_egg::apply_entity_variant(item, &frame, Some(player));
+    frame.set_facing(face);
+    let sound = frame.get_place_sound();
+    let frame_arc = Arc::new(frame);
+    if is_hanging_place_cancelled(world, frame_arc.clone(), player.entity_id(), location, face) {
+        return BlockActionResult::Fail;
+    }
+    world.play_sound(sound, SoundCategory::Blocks, &frame_pos);
+    world.emit_game_event(GameEvent::EntityPlace.name(), frame_pos);
+    world.spawn_entity(frame_arc);
+    BlockActionResult::Success
+}
+
+fn is_hanging_place_cancelled(
+    world: &crate::world::World,
+    entity: Arc<dyn crate::entity::EntityBase>,
+    player_id: i32,
+    block_pos: BlockPos,
+    block_face: BlockDirection,
+) -> bool {
+    let Some(server_arc) = world.server.upgrade() else {
+        return false;
+    };
+    if !server_arc
+        .plugin_manager
+        .has_handlers::<crate::plugin::api::events::hanging::hanging_place::HangingPlaceEvent>()
+    {
+        return false;
+    }
+    server_arc
+        .plugin_manager
+        .fire_blocking_lazy(&server_arc, || {
+            let player_arc = world.get_player_by_id(player_id);
+            crate::plugin::api::events::hanging::hanging_place::HangingPlaceEvent::new(
+                entity, player_arc, block_pos, block_face,
+            )
+        })
+        .is_some_and(|event| event.cancelled)
 }

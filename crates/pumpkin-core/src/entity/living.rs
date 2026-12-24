@@ -1637,7 +1637,26 @@ impl LivingEntity {
         self.arrow_count.load(Relaxed)
     }
 
-    pub fn set_arrow_count(&self, count: i32) {
+    pub fn set_arrow_count(&self, mut count: i32) {
+        let old = self.arrow_count.load(Relaxed);
+        if old != count
+            && let Some(server) = self.entity.world.load().server.upgrade()
+            && server
+                .plugin_manager
+                .has_hot_event(crate::plugin::HotEvent::ArrowBodyCountChange)
+            && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                crate::plugin::api::events::entity::arrow_body_count_change::ArrowBodyCountChangeEvent::new(
+                    self.entity.entity_id,
+                    old.max(0) as u32,
+                    count.max(0) as u32,
+                )
+            })
+        {
+            if event.cancelled {
+                return;
+            }
+            count = event.new_amount as i32;
+        }
         self.arrow_count.store(count, Relaxed);
         self.entity.set_synced_data(
             tracked_data::living_entity::DATA_ARROW_COUNT_ID,

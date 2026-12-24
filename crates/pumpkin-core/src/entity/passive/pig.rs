@@ -338,7 +338,21 @@ impl Mob for PigEntity {
 
     fn mob_on_lightning_strike(&self, caller: &dyn EntityBase, lightning: &LightningBoltEntity) {
         let world = self.get_entity().world.load_full();
-        let converted = (world.level_info.load().difficulty != Difficulty::Peaceful)
+        let can_convert = world.level_info.load().difficulty != Difficulty::Peaceful;
+        let cancelled = can_convert
+            && world.server.upgrade().is_some_and(|server| {
+                server
+                    .plugin_manager
+                    .fire_blocking_lazy(&server, || {
+                        crate::plugin::api::events::entity::pig_zap::PigZapEvent::new(
+                            self.get_entity().entity_id,
+                            lightning.get_entity().entity_id,
+                            0,
+                        )
+                    })
+                    .is_some_and(|event| event.cancelled)
+            });
+        let converted = (can_convert && !cancelled)
             .then(|| {
                 convert_to(
                     self,

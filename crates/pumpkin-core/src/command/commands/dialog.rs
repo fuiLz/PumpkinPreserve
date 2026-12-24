@@ -24,11 +24,23 @@ impl CommandExecutor for DialogClearExecutor {
     fn execute(&self, context: &CommandContext) -> CommandExecutorResult {
         let targets = EntityArgumentType::get_players(context, ARG_TARGETS)?;
 
-        let count = targets.len();
+        let mut cleared = 0usize;
         let packet = CPlayClearDialog::new();
         for player in &targets {
+            if let Some(server) = player.world().server.upgrade()
+                && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                    crate::plugin::api::events::dialog::dialog_clear::DialogClearEvent::new(
+                        player.clone(),
+                    )
+                })
+                && event.cancelled
+            {
+                continue;
+            }
             player.try_send_client_packet(&packet);
+            cleared += 1;
         }
+        let count = cleared;
 
         let msg = if count == 1 {
             TextComponent::text(format!(

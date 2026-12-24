@@ -103,6 +103,19 @@ impl EnderDragonEntity {
         if old == kind {
             return;
         }
+        if let Some(server) = self.get_entity().world.load().server.upgrade()
+            && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                crate::plugin::api::events::entity::ender_dragon_change_phase::EnderDragonChangePhaseEvent {
+                    entity_id: self.get_entity().entity_id,
+                    current_phase: format!("{old:?}"),
+                    new_phase: format!("{kind:?}"),
+                    cancelled: false,
+                }
+            })
+            && event.cancelled
+        {
+            return;
+        }
         self.phase_manager.get_phase(old).end(self);
         self.phase.store(kind);
         self.get_entity().set_synced_data(

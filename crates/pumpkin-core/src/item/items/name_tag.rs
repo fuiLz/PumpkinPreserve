@@ -29,7 +29,27 @@ impl ItemBehaviour for NameTagItem {
             && living.entity.is_alive()
             && let Some(name) = item.get_data_component::<CustomNameImpl>()
         {
-            entity.set_custom_name(name.name.clone());
+            let mut custom_name = name.name.clone();
+            if let Some(server) = raw_entity.world.load().server.upgrade()
+                && server
+                    .plugin_manager
+                    .has_handlers::<crate::plugin::api::events::player::player_name_entity::PlayerNameEntityEvent>()
+                && let Some(player_arc) = raw_entity.world.load().get_player_by_id(player.entity_id())
+                && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                    crate::plugin::api::events::player::player_name_entity::PlayerNameEntityEvent {
+                        player: player_arc,
+                        entity_id: raw_entity.entity_id,
+                        name: custom_name.clone(),
+                        cancelled: false,
+                    }
+                })
+            {
+                if event.cancelled {
+                    return false;
+                }
+                custom_name = event.name;
+            }
+            entity.set_custom_name(custom_name);
             if let Some(mob) = entity.get_mob() {
                 mob.get_mob_entity()
                     .persistence_required

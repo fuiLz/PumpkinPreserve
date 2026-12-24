@@ -112,9 +112,29 @@ pub trait FlowingFluid: Send + Sync {
             let new_fluid_state = self.get_new_liquid(world, fluid, block_pos);
 
             if let Some(new_state) = new_fluid_state {
-                let new_state_id = new_state.to_state_id(fluid);
+                let mut new_state_id = new_state.to_state_id(fluid);
 
                 if new_state_id != current_block_state_id {
+                    if let Some(server) = world.server.upgrade()
+                        && server
+                            .plugin_manager
+                            .has_hot_event(crate::plugin::HotEvent::FluidLevelChange)
+                        && let Some(event) = server.plugin_manager.fire_blocking_lazy(
+                            &server,
+                            || {
+                                crate::plugin::api::events::block::fluid_level_change::FluidLevelChangeEvent::new(
+                                    *block_pos,
+                                    world.clone(),
+                                    new_state_id,
+                                )
+                            },
+                        )
+                    {
+                        if event.cancelled {
+                            return;
+                        }
+                        new_state_id = event.new_state_id;
+                    }
                     world.set_block_state(block_pos, new_state_id, BlockFlags::NOTIFY_ALL);
 
                     // Schedule next tick for this position
@@ -126,11 +146,28 @@ pub trait FlowingFluid: Send + Sync {
                 state_for_spreading = new_state;
             } else {
                 if !waterlogged {
-                    world.set_block_state(
-                        block_pos,
-                        Block::AIR.default_state.id,
-                        BlockFlags::NOTIFY_ALL,
-                    );
+                    let mut drain_state_id = Block::AIR.default_state.id;
+                    if let Some(server) = world.server.upgrade()
+                        && server
+                            .plugin_manager
+                            .has_hot_event(crate::plugin::HotEvent::FluidLevelChange)
+                        && let Some(event) = server.plugin_manager.fire_blocking_lazy(
+                            &server,
+                            || {
+                                crate::plugin::api::events::block::fluid_level_change::FluidLevelChangeEvent::new(
+                                    *block_pos,
+                                    world.clone(),
+                                    drain_state_id,
+                                )
+                            },
+                        )
+                    {
+                        if event.cancelled {
+                            return;
+                        }
+                        drain_state_id = event.new_state_id;
+                    }
+                    world.set_block_state(block_pos, drain_state_id, BlockFlags::NOTIFY_ALL);
                 }
                 return; // Don't spread if fluid is gone
             }
@@ -350,14 +387,20 @@ pub trait FlowingFluid: Send + Sync {
         // Before the replaced block breaks, so a cancel leaves it in place.
         // TODO: pass the source position as `from`, not the target.
         let replaced = Block::from_state_id(current_state_id);
-        let event = crate::plugin::api::events::block::block_from_to::BlockFromToEvent::new(
-            world.clone(),
-            *pos,
-            *pos,
-            Block::from_state_id(state_id),
-        );
-        if world.fire_block_event(pos, replaced, event).is_none() {
-            return;
+        if let Some(server) = world.server.upgrade()
+            && server
+                .plugin_manager
+                .has_hot_event(crate::plugin::HotEvent::BlockFromTo)
+        {
+            let event = crate::plugin::api::events::block::block_from_to::BlockFromToEvent::new(
+                world.clone(),
+                *pos,
+                *pos,
+                Block::from_state_id(state_id),
+            );
+            if world.fire_block_event(pos, replaced, event).is_none() {
+                return;
+            }
         }
         // Replace non-fluid blocks
         if self.get_effective_props(fluid, current_state_id).is_none()

@@ -2639,9 +2639,15 @@ async fn removal_clears_brain_memories_after_unload_serialization()
                     .is_some_and(|memories| memories.get(types::HOME.id().name()).is_some())
             };
             assert!(saved_home);
-            assert!(cow.get_entity().removal_reason.load() == Some(RemovalReason::UnloadedToChunk));
+            assert_eq!(
+                cow.get_entity().removal_reason.load(),
+                Some(RemovalReason::UnloadedToChunk)
+            );
             cow.get_entity().remove();
-            assert!(cow.get_entity().removal_reason.load() == Some(RemovalReason::UnloadedToChunk));
+            assert_eq!(
+                cow.get_entity().removal_reason.load(),
+                Some(RemovalReason::UnloadedToChunk)
+            );
         } else {
             cow.get_entity().remove();
         }
