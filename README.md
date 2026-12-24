@@ -1,18 +1,18 @@
 <div align="center">
 
-# Pumpkin
+# PumpkinPreserve
 
-[![CI](https://github.com/Pumpkin-MC/Pumpkin/actions/workflows/rust.yml/badge.svg)](https://github.com/Pumpkin-MC/Pumpkin/actions/workflows/rust.yml)
-[![Matrix](https://img.shields.io/matrix/pumpkin:pumpkinmc.org?server_fqdn=matrix.pumpkinmc.org&fetchMode=summary&label=Matrix&logo=matrix&logoColor=ffffff&color=0DBD8B)](https://matrix.to/#/#pumpkin:pumpkinmc.org)
-[![Discord](https://img.shields.io/discord/1268592337445978193.svg?label=&logo=discord&logoColor=ffffff&color=7389D8&labelColor=6A7EC2)](https://discord.gg/wT8XjrjKkf)
-[![License: GPL](https://img.shields.io/badge/License-GPLv3-yellow.svg)](https://opensource.org/licenses/gpl-3-0)
+[![Repository](https://img.shields.io/badge/GitHub-fuiLz%2FPumpkinPreserve-181717?logo=github)](https://github.com/fuiLz/PumpkinPreserve)
+[![Upstream](https://img.shields.io/badge/Fork%20of-Pumpkin--MC%2FPumpkin-orange?logo=github)](https://github.com/Pumpkin-MC/Pumpkin)
+[![Minecraft](https://img.shields.io/badge/Minecraft%20Java-26.4.1-5B8731)](https://github.com/fuiLz/PumpkinPreserve)
+[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-yellow.svg)](https://opensource.org/licenses/gpl-3-0)
 
-[Website](https://pumpkinmc.org/) • [Download](https://pumpkinmc.org/download/) • [Docs](https://docs.pumpkinmc.org/) • [Matrix](https://matrix.to/#/#pumpkin:pumpkinmc.org) • [Discord](https://discord.gg/wT8XjrjKkf)
+[Repository](https://github.com/fuiLz/PumpkinPreserve) • [Upstream Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) • [Upstream Docs](https://docs.pumpkinmc.org/) • [Upstream Matrix](https://matrix.to/#/#pumpkin:pumpkinmc.org) • [Upstream Discord](https://discord.gg/wT8XjrjKkf)
 
 </div>
 
-[Pumpkin](https://pumpkinmc.org/) is a Minecraft server built entirely in Rust, offering a fast, efficient,
-and customizable experience. It prioritizes performance and player enjoyment while adhering to the core mechanics of the game.
+**PumpkinPreserve** is a fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), a fast, multi-threaded Minecraft server written entirely in Rust. This fork focuses on **Java Edition `26.4.1` vanilla parity** (especially redstone and core gameplay mechanics), a **zero-overhead plugin event fast-path**, and **functional Paper/Bukkit plugin portability** without sacrificing Rust's performance advantages.
+
 <div align="center">
 
 ![Pumpkin Chunk Loading](./assets/pumpkin-chunk-loading.webp)
@@ -20,110 +20,116 @@ and customizable experience. It prioritizes performance and player enjoyment whi
 </div>
 
 > [!IMPORTANT]
-> Pumpkin is currently under heavy development.
->
-> [See what needs to be done before the 1.0.0 Release](https://github.com/Pumpkin-MC/Pumpkin/issues/449)
+> Pumpkin and PumpkinPreserve are under active development. Neither full vanilla Java `26.4.1` parity nor complete Paper event coverage is finished yet. See [docs/paper-api-matrix.md](docs/paper-api-matrix.md) and [docs/plugin-api-audit.md](docs/plugin-api-audit.md) for current coverage and open gaps.
 
-## Quick Start
+## Fork Overview & Goals
 
-Install on Linux / macOS:
+- **Java Edition `26.4.1` Parity**: Prioritize observable vanilla redstone and core gameplay mechanics (timing, ordering, quasi-connectivity/BUD behavior, pistons, and moving blocks) while excluding crash-level update suppression and unintended duping exploits. Bedrock support is kept compiling/non-regressing rather than targeted for parity work.
+- **Zero-Overhead Plugin Event Architecture**: Keep hot tick, redstone, physics, packet, and entity paths free of unnecessary allocations or `Arc<World>` clones when no plugin is subscribed to an event.
+- **Functional Paper Plugin Portability**: Track capability-equivalent APIs for Paper/Bukkit plugins (API names may differ) across both Native Rust plugins and Wasm/WIT `v0.2` plugins, as outlined in [docs/paper-api-matrix.md](docs/paper-api-matrix.md).
+- **Performance & Concurrency**: Preserve upstream Pumpkin's Tokio networking/I/O runtime, Rayon `simulation_pool` and `compute_pool`, parallel entity islands, and client-authoritative player movement.
 
-```sh
-curl -sSfL https://pumpkinmc.org/install.sh | sh
+## Key Additions in PumpkinPreserve
+
+### Zero-Overhead `HotEvent` Bitmask & Lazy Dispatch
+
+High-frequency events are tracked in an atomic bitmask (`HotEvent` in [crates/pumpkin-core/src/plugin/mod.rs](crates/pumpkin-core/src/plugin/mod.rs)). Hot call sites check `plugin_manager.has_hot_event(...)` (an `Ordering::Acquire` atomic load) and dispatch through `PluginManager::fire_blocking_lazy`:
+
+- When no plugin listens to a guarded event, no payload is constructed and no `Arc<World>` clone or handler snapshot lookup occurs.
+- When at least one listener is registered, the payload is constructed lazily inside `fire_blocking_lazy` and dispatched synchronously with priority ordering.
+
+### `[parity]` Configuration (`ParityConfig`)
+
+Technical-Minecraft and event-overhead trade-offs are configured under the root `[parity]` section of `pumpkin.toml` (defined in [crates/pumpkin-config/src/parity.rs](crates/pumpkin-config/src/parity.rs)):
+
+```toml
+[parity]
+redstone_fire_wire_events = true
 ```
 
-Or grab a prebuilt binary from the [Download page](https://pumpkinmc.org/download/) (also available on [GitHub Releases](https://github.com/Pumpkin-MC/Pumpkin/releases)). See the [Quick Start guide](https://docs.pumpkinmc.org/#quick-start) and [Documentation](https://docs.pumpkinmc.org/) for setup details.
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `redstone_fire_wire_events` | `true` | Controls whether `redstone_wire` fires per-block `BlockRedstoneEvent` callbacks when at least one plugin listens. Has zero cost when no listener subscribes; set to `false` to avoid slowing down large redstone dust arrays while keeping events enabled for other redstone components. |
 
-Prebuilt Linux binaries require glibc. Alpine Linux uses musl, so the binaries do not run on a standard Alpine installation. On an Alpine host with Docker, use the [official Pumpkin container image](https://docs.pumpkinmc.org/#docker), which includes a glibc-based userspace.
+### Dual-Track Plugin Ecosystem
 
-## Goals
+PumpkinPreserve supports two plugin tracks so high-frequency plugins avoid boundary overhead while general plugins can run sandboxed:
 
-- **Performance**: Leveraging multi-threading for maximum speed and efficiency.
-- **Compatibility**: Supports the latest Java & Bedrock Minecraft server version while adhering to vanilla game mechanics.
-- **Security**: Prioritizes security by preventing known security exploits.
-- **Flexibility**: Highly configurable, with the ability to disable unnecessary features.
-- **Extensibility**: Provides a foundation for plugin development.
+- **Native Rust API** (`PLUGIN_API_VERSION = 17` in [crates/pumpkin-core/src/plugin/mod.rs](crates/pumpkin-core/src/plugin/mod.rs)): Recommended for anti-cheat, region/claim protection, packet filters, and high-frequency redstone/physics hooks.
+- **Wasm/WIT `v0.2` SDK** (`pumpkin-plugin-api`, `pumpkin-plugin-wit`, `pumpkin-wasm-host`): Well-suited for commands, GUIs, moderation workflows, quests, and lower-frequency gameplay plugins.
 
-## Features
+See [docs/paper-api-matrix.md](docs/paper-api-matrix.md) for capability status and [docs/plugin-api-audit.md](docs/plugin-api-audit.md) (generated by [tools/audit-plugin-events.ps1](tools/audit-plugin-events.ps1)) for live event coverage, including events that are currently defined but not yet fired.
 
-- [x] Configuration (toml)
-- [Tracking: Protocol](https://github.com/Pumpkin-MC/Pumpkin/issues/1401)
-  - [x] Server Status/Ping
-  - [x] Encryption
-  - [x] Packet Compression
-  - [x] Java Edition
-  - [x] Bedrock Edition (W.I.P)
-  - ...
-- [Tracking: World](https://github.com/Pumpkin-MC/Pumpkin/issues/1403)
-  - [x] Player Tab-list
-  - [x] Scoreboard
-  - [x] World Loading
-  - [x] World Time
-  - [x] World Borders
-  - [x] World Saving
-  - [x] Lighting
-  - [x] Entity Spawning
-  - [x] Bossbar
-  - [x] Chunk Loading (Vanilla, Linear, Pump)
-  - [Chunk Generation](https://github.com/Pumpkin-MC/Pumpkin/issues/36)
-  - [x] Chunk Saving (Vanilla, Linear, Pump)
-  - [Redstone](https://github.com/Pumpkin-MC/Pumpkin/issues/1402)
-  - [x] Liquid Physics
-  - ...
-- [Tracking: Player](https://github.com/Pumpkin-MC/Pumpkin/issues/1405)
-  - [x] Skins
-  - [x] Teleport
-  - [x] Movement
-  - [x] Animation
-  - [x] Inventory
-  - [Combat](https://github.com/Pumpkin-MC/Pumpkin/issues/1404)
-  - [x] Experience
-  - [x] Hunger
-  - [X] Off Hand
-  - [X] Advancements (W.I.P)
-  - [x] Eating
-  - ...
-- Entities
-  - [x] Non-Living (Minecart, Eggs...) (W.I.P)
-  - [x] Entity Effects
-  - [x] Players
-  - [x] Mobs (W.I.P)
-  - [x] Animals (W.I.P)
-  - [Entity AI](https://github.com/Pumpkin-MC/Pumpkin/issues/1406)
-  - [x] Boss (W.I.P)
-  - [x] Villagers (W.I.P)
-  - [X] Entity Saving
-- Server
-  - [Plugins](https://github.com/Pumpkin-MC/Pumpkin/issues/1407)
-  - [x] Query
-  - [x] [Minecraft Server Management Protocol (MSMP)](https://minecraft.wiki/w/Minecraft_Server_Management_Protocol)
-  - [x] Inventories
-  - [x] Particles
-  - [x] Chat
-  - [Commands](https://github.com/Pumpkin-MC/Pumpkin/issues/15)
-  - [x] Permissions
-  - [x] Translations
-- Proxy
-  - [x] [BungeeCord](https://github.com/SpigotMC/BungeeCord)
-  - [x] [BungeeGuard](https://github.com/lucko/BungeeGuard)
-  - [x] [Velocity](https://github.com/PaperMC/Velocity)
+### Redstone Event Coverage
 
-<!-- Check out our [Github Project](https://github.com/orgs/Pumpkin-MC/projects/3) to see current progress. -->
+`BlockRedstoneEvent` is gated by `HotEvent::BlockRedstone` and wired through the shared helpers `fire_block_redstone_event` and `fire_block_redstone_current_event` in [crates/pumpkin-core/src/block/blocks/redstone/mod.rs](crates/pumpkin-core/src/block/blocks/redstone/mod.rs). Call sites span redstone components including wire (controlled by `redstone_fire_wire_events`), repeaters, comparators, torches, observers, copper bulbs, lamps, levers, buttons, pressure plates, daylight detectors, target blocks, tripwire hooks, sculk sensors, dispensers, droppers, and crafters. Each caller honors both `cancelled` and analog `new_current` overrides clamped to `0..=15`.
 
-## Contributions
+## Building, Running & Testing
 
-Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md)
+### Prerequisites
 
-## Communication
+- **Rust**: `stable` toolchain with **edition 2024** support (minimum supported Rust version `1.97`, see [Cargo.toml](Cargo.toml) and [rust-toolchain.toml](rust-toolchain.toml)).
 
-Consider joining [our Matrix space](https://matrix.to/#/#pumpkin:pumpkinmc.org) (or alternatively [our Discord server](https://discord.gg/wT8XjrjKkf), which is bridged with Matrix) to stay up-to-date on events, updates, and connect with other members.
+### Build
 
-## Funding
+The default `[profile.release]` enables fat LTO (`lto = true`). To match CI release builds (`.github/workflows/release.yml` and `.github/workflows/nightly.yml`) for faster link times, set `CARGO_PROFILE_RELEASE_LTO=thin`:
 
-If you want to fund me and help the project, check out the [Donation Page](https://pumpkinmc.org/donate/).
+```sh
+# Standard release build (fat LTO)
+cargo build --release --bin pumpkin
+
+# CI-matching release build (thin LTO)
+CARGO_PROFILE_RELEASE_LTO=thin cargo build --release --bin pumpkin
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:CARGO_PROFILE_RELEASE_LTO = "thin"
+cargo build --release --bin pumpkin
+```
+
+### Run
+
+```sh
+cargo run --release --bin pumpkin
+```
+
+### Testing & Audits
+
+Run the built-in redstone GameTests (see [INTEGRATION_TESTING.md](INTEGRATION_TESTING.md) for selector syntax and creating new tests):
+
+```sh
+cargo run --bin pumpkin -- --tests "pumpkin:redstone_*"
+```
+
+Regenerate the plugin event coverage report ([docs/plugin-api-audit.md](docs/plugin-api-audit.md)) on Windows PowerShell:
+
+```powershell
+.\tools\audit-plugin-events.ps1
+```
+
+## Documentation
+
+- [AGENTS.md](AGENTS.md) — Repository layout, fork goals, performance/safety redlines, and lint/verification commands.
+- [docs/paper-api-matrix.md](docs/paper-api-matrix.md) — Paper-to-Pumpkin functional capability matrix and known gaps.
+- [docs/plugin-api-audit.md](docs/plugin-api-audit.md) — Auto-generated audit of defined, fired, Wasm-mapped, and `HotEvent`-guarded events.
+- [.agents/skills/paper-plugin-migration/SKILL.md](.agents/skills/paper-plugin-migration/SKILL.md) — Dual-track Native + Wasm/WIT plugin migration workflow and hot-event rules.
+- [INTEGRATION_TESTING.md](INTEGRATION_TESTING.md) — Guide to creating and running GameTests.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines.
+
+## Inherited Pumpkin Features
+
+PumpkinPreserve builds on upstream Pumpkin's core capabilities:
+
+- **Networking & Protocol**: Java Edition (`26.4.1`), Bedrock Edition (W.I.P., non-parity in this fork), encryption, packet compression, server status/ping, Query, and [Minecraft Server Management Protocol (MSMP)](https://minecraft.wiki/w/Minecraft_Server_Management_Protocol).
+- **World & Gameplay**: World loading/saving, chunk loading/saving (Vanilla, Linear, Pump), chunk generation, lighting, world borders, world time, liquid physics, redstone, scoreboards, bossbars, tab-list, entities, AI, and villagers (W.I.P.).
+- **Player & Server**: Skins, movement, animations, inventories, off-hand, experience, hunger, eating, advancements (W.I.P.), chat, commands, permissions, particles, and translations.
+- **Proxies**: [BungeeCord](https://github.com/SpigotMC/BungeeCord), [BungeeGuard](https://github.com/lucko/BungeeGuard), and [Velocity](https://github.com/PaperMC/Velocity).
 
 ## License & Attribution
 
-* **Pumpkin Server**: Licensed under the [GNU General Public License v3.0 (GPLv3)](LICENSE).
-* **Plugin API (`pumpkin-plugin-api` & `pumpkin-plugin-wit`)**: Dual-licensed under [MIT](crates/pumpkin-plugin-api/LICENSE-MIT) OR [Apache-2.0](crates/pumpkin-plugin-api/LICENSE-APACHE) for maximum flexibility when writing plugins.
-* **Third-Party Assets & Data**: Bedrock mappings, protocol conversion data, and Minecraft assets are subject to their respective licenses and attribution terms. See [assets/NOTICE.md](assets/NOTICE.md) for full details.
+- **Upstream Attribution**: PumpkinPreserve is a fork of [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin) by the Pumpkin-MC contributors.
+- **Server Crates**: Licensed under the [GNU General Public License v3.0 (GPLv3)](LICENSE).
+- **Plugin SDK Crates (`pumpkin-plugin-api`, `pumpkin-plugin-wit`, and `pumpkin-plugin-utils`)**: Dual-licensed under MIT OR Apache-2.0 for maximum flexibility when writing plugins. See [crates/pumpkin-plugin-api/LICENSE-MIT](crates/pumpkin-plugin-api/LICENSE-MIT), [crates/pumpkin-plugin-api/LICENSE-APACHE](crates/pumpkin-plugin-api/LICENSE-APACHE), [crates/pumpkin-plugin-wit/LICENSE-MIT](crates/pumpkin-plugin-wit/LICENSE-MIT), [crates/pumpkin-plugin-wit/LICENSE-APACHE](crates/pumpkin-plugin-wit/LICENSE-APACHE), and [crates/pumpkin-plugin-utils/Cargo.toml](crates/pumpkin-plugin-utils/Cargo.toml).
+- **Third-Party Assets & Data**: Bedrock mappings, protocol conversion data, and Minecraft assets are subject to their respective licenses and attribution terms. See [assets/NOTICE.md](assets/NOTICE.md) for full details.

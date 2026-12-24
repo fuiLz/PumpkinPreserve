@@ -14,4 +14,4 @@ Chunk loading uses a ticket and level system modelled on vanilla, in `src/chunk_
 
 ## Performance
 
-Chunk generation is the hottest path in the server. For changes here, run the Criterion benches in `benches/` on `master` and on your branch, and put both numbers in the PR. If generation gets slower, compare the data and the codegen output between the two commits before you blame threading. The cause is often not where it looks.
+Chunk generation is the hottest path in the server. For changes here, run the Criterion benches in `benches/` on both the base commit and your branch, and record both numbers when reporting results. If generation gets slower, compare the data and the codegen output between the two commits before you blame threading. The cause is often not where it looks.
