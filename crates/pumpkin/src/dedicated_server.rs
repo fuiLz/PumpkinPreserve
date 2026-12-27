@@ -1,15 +1,18 @@
 use std::{
+    io::{IsTerminal, Write},
     process::exit,
     sync::{Arc, atomic::Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use pumpkin::DedicatedServerOptions;
-use pumpkin_config::{LoadConfiguration, PumpkinConfig};
+use pumpkin_config::{LoadConfiguration, PanelConfig, PumpkinConfig};
 use pumpkin_core::{
-    PumpkinServer, SERVER_EXIT_CODE, data::VanillaData, plugin::loader::PluginLoader,
+    PumpkinServer, RESTART_EXIT_CODE, RESTART_REQUESTED, SERVER_EXIT_CODE, data::VanillaData,
+    plugin::loader::PluginLoader,
 };
 use pumpkin_data::packet::CURRENT_MC_VERSION;
+use pumpkin_panel::{PanelServer, logs::LogBuffer};
 use pumpkin_util::text::{TextComponent, color::NamedColor};
 use pumpkin_wasm_host::WasmPluginLoader;
 use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
@@ -27,17 +30,60 @@ pub const DONATE_URL: &str = "https://pumpkinmc.org/donate/";
 pub async fn run(options: DedicatedServerOptions) {
     let time = Instant::now();
 
+    if let Some(prev_pid) = options.wait_pid {
+        wait_for_previous_process(prev_pid).await;
+    }
+
     let exec_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
-    let config = PumpkinConfig::load(&exec_dir);
+    let mut config = PumpkinConfig::load(&exec_dir);
 
     if options.init_settings {
         exit(0);
     }
 
+    // Apply any staged backup restore before worlds are opened.
+    let pending_restore_err =
+        pumpkin_panel::backup::apply_pending_restore(&exec_dir, &config.advanced.panel.backup_dir)
+            .err();
+    if let Some(err) = &pending_restore_err {
+        report_pre_logger_error(&format!("Failed to apply pending backup restore: {err}"));
+    }
+
+    // First-run interactive prompt for the optional embedded management panel.
+    if options.convert_world.is_none()
+        && !config.advanced.panel.prompted
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        run_first_time_panel_wizard(&exec_dir, &mut config);
+    }
+
+    if config.advanced.panel.enabled && config.advanced.panel.token.is_empty() {
+        config.advanced.panel.token = PanelConfig::generate_token();
+        let _ = persist_panel_settings(&exec_dir, &config.advanced.panel);
+    }
+
     let vanilla_data = VanillaData::load();
 
-    pumpkin_core::init_logger(&config.advanced);
+    let panel_log_buffer = if config.advanced.panel.enabled {
+        let buf = LogBuffer::new(config.advanced.panel.log_buffer_lines);
+        pumpkin_core::init_logger_with_tap(&config.advanced, Some(buf.as_log_tap()));
+        Some(buf)
+    } else {
+        pumpkin_core::init_logger(&config.advanced);
+        None
+    };
+
+    if let Some(err) = pending_restore_err {
+        tracing::error!("Failed to apply pending backup restore: {err}");
+    }
+
+    if config.advanced.panel.enabled && config.advanced.networking.proxy.enabled {
+        warn!(
+            "Embedded management panel is enabled while networking.proxy.enabled = true (sub-server mode). This is allowed but not recommended for sub-servers."
+        );
+    }
 
     if let Some(target_arg) = options.convert_world {
         let anvil_default = match &config.advanced.world.chunk {
@@ -184,6 +230,7 @@ pub async fn run(options: DedicatedServerOptions) {
     let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
     let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![wasm_loader, native_wit_loader];
 
+    let panel_cfg = config.advanced.panel.clone();
     let pumpkin_server = PumpkinServer::new(
         config.basic,
         config.advanced,
@@ -208,9 +255,12 @@ pub async fn run(options: DedicatedServerOptions) {
             .to_pretty_console()
     );
     let advanced_config = &pumpkin_server.server.advanced_config;
+    let java_enabled = advanced_config.networking.java.enabled;
+    let bedrock_enabled = advanced_config.networking.bedrock.enabled
+        && advanced_config.networking.bedrock.nethernet.enabled;
     info!(
         "Server is now running. Connect using port: {}{}{}",
-        if advanced_config.networking.java.enabled {
+        if java_enabled {
             format!(
                 "{} {}",
                 TextComponent::text("Java Edition:")
@@ -223,12 +273,12 @@ pub async fn run(options: DedicatedServerOptions) {
         } else {
             TextComponent::text(String::new()).to_pretty_console()
         },
-        if advanced_config.networking.java.enabled && advanced_config.networking.bedrock.enabled {
+        if java_enabled && bedrock_enabled {
             " | " // Separator if both are enabled
         } else {
             ""
         },
-        if advanced_config.networking.bedrock.enabled {
+        if bedrock_enabled {
             format!(
                 "{} {}",
                 TextComponent::text("Bedrock Edition:")
@@ -246,6 +296,26 @@ pub async fn run(options: DedicatedServerOptions) {
         }
     );
 
+    if let Some(log_buf) = panel_log_buffer {
+        let addr = panel_cfg.effective_address();
+        let port = addr.port();
+        info!("============================================================");
+        info!("  Embedded management panel started: http://{addr}");
+        if panel_cfg.password_hash.is_empty() {
+            info!("  Login token: {}", panel_cfg.token);
+        } else {
+            info!("  Login: use your custom password or the token in pumpkin.toml");
+        }
+        info!("  Remote SSH tunnel: ssh -L {port}:127.0.0.1:{port} <user>@<server-ip>");
+        info!("============================================================");
+
+        let panel_server = Arc::clone(&pumpkin_server.server);
+        let panel_root = exec_dir.clone();
+        tokio::spawn(async move {
+            PanelServer::run(panel_server, panel_root, panel_cfg, log_buf).await;
+        });
+    }
+
     pumpkin_server.start().await;
 
     info!(
@@ -255,7 +325,164 @@ pub async fn run(options: DedicatedServerOptions) {
             .to_pretty_console()
     );
 
+    if RESTART_REQUESTED.load(Ordering::Acquire) {
+        if std::env::var_os("INVOCATION_ID").is_some() {
+            exit(RESTART_EXIT_CODE);
+        }
+        spawn_self_restart();
+        exit(0);
+    }
+
     exit(SERVER_EXIT_CODE.load(Ordering::Acquire));
+}
+
+async fn wait_for_previous_process(prev_pid: u32) {
+    if prev_pid == 0 || prev_pid == std::process::id() {
+        return;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let poll_interval = Duration::from_millis(150);
+
+    while Instant::now() < deadline && is_process_alive(prev_pid) {
+        tokio::time::sleep(poll_interval).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(output) = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let needle = format!(",\"{pid}\",");
+        stdout.contains(&needle)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "pending backup restore runs before logger initialization"
+)]
+fn report_pre_logger_error(message: &str) {
+    eprintln!("{message}");
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "first-run interactive panel wizard runs before logger initialization"
+)]
+fn run_first_time_panel_wizard(exec_dir: &std::path::Path, config: &mut PumpkinConfig) {
+    let is_subserver = config.advanced.networking.proxy.enabled;
+    println!();
+    println!("============================================================");
+    if is_subserver {
+        println!("Proxy sub-server mode detected (networking.proxy.enabled = true).");
+        println!("The embedded web management panel is generally not recommended on sub-servers.");
+        print!("Enable the embedded lightweight web management panel anyway? [y/N]: ");
+    } else {
+        println!("Welcome to PumpkinPreserve!");
+        println!(
+            "The embedded lightweight web management panel listens on 127.0.0.1:25590 only, uses minimal resources, and provides a live console, settings, and backups."
+        );
+        print!("Enable the embedded lightweight web management panel? [Y/n]: ");
+    }
+    let _ = std::io::stdout().flush();
+
+    let mut input = String::new();
+    let enable = if std::io::stdin().read_line(&mut input).is_ok() {
+        let ans = input.trim().to_ascii_lowercase();
+        if ans.is_empty() {
+            !is_subserver
+        } else {
+            matches!(ans.as_str(), "y" | "yes")
+        }
+    } else {
+        !is_subserver
+    };
+
+    config.advanced.panel.prompted = true;
+    config.advanced.panel.enabled = enable;
+    if enable && config.advanced.panel.token.is_empty() {
+        config.advanced.panel.token = PanelConfig::generate_token();
+    }
+    let _ = persist_panel_settings(exec_dir, &config.advanced.panel);
+    println!("============================================================");
+    println!();
+}
+
+fn persist_panel_settings(exec_dir: &std::path::Path, panel: &PanelConfig) -> Result<(), String> {
+    let raw = pumpkin_panel::config_api::read_raw_config(exec_dir)?;
+    let mut doc: toml::Value =
+        toml::from_str(&raw).map_err(|e| format!("Failed to parse pumpkin.toml: {e}"))?;
+    let Some(root_table) = doc.as_table_mut() else {
+        return Err("pumpkin.toml root is not a table".to_string());
+    };
+    if !root_table.get("panel").is_some_and(toml::Value::is_table) {
+        root_table.insert(
+            "panel".to_string(),
+            toml::Value::Table(toml::map::Map::new()),
+        );
+    }
+    if let Some(toml::Value::Table(tbl)) = root_table.get_mut("panel") {
+        tbl.insert("enabled".to_string(), toml::Value::Boolean(panel.enabled));
+        tbl.insert("prompted".to_string(), toml::Value::Boolean(panel.prompted));
+        tbl.insert(
+            "token".to_string(),
+            toml::Value::String(panel.token.clone()),
+        );
+    }
+    let serialized =
+        toml::to_string_pretty(&doc).map_err(|e| format!("Failed to serialize TOML: {e}"))?;
+    pumpkin_panel::config_api::write_raw_config(exec_dir, &serialized)
+}
+
+fn spawn_self_restart() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut forwarded = Vec::new();
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--wait-pid" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with("--wait-pid=") {
+            continue;
+        }
+        forwarded.push(arg);
+    }
+    let pid = std::process::id().to_string();
+    let _ = std::process::Command::new(exe)
+        .arg("--wait-pid")
+        .arg(pid)
+        .args(forwarded)
+        .spawn();
 }
 
 fn print_support_links_and_warning() {

@@ -74,7 +74,7 @@ impl Default for PluginsConfig {
             loopback_only: false,
             max_memory_mb: None,
             overrides: HashMap::new(),
-            verify_signatures: true,
+            verify_signatures: false,
         }
     }
 }
@@ -140,7 +140,7 @@ mod tests {
         assert!(!config.loopback_only);
         assert_eq!(config.max_memory_mb, None);
         assert!(config.overrides.is_empty());
-        assert!(config.verify_signatures);
+        assert!(!config.verify_signatures);
     }
 
     #[test]

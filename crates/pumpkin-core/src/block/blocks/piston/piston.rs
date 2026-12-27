@@ -36,6 +36,9 @@ impl BlockMetadata for PistonBlock {
 }
 
 impl PistonBlock {
+    /// Vanilla `PistonBaseBlock.isPushable` checks: air, unpushable obsidian-family blocks,
+    /// extended pistons, unbreakable blocks (`hardness == -1.0`), `PistonBehavior` rules, and
+    /// block entities.
     #[must_use]
     pub fn is_movable(
         block: &Block,
@@ -44,7 +47,6 @@ impl PistonBlock {
         can_break: bool,
         piston_dir: BlockDirection,
     ) -> bool {
-        // TODO: more checks
         if state.is_air() {
             return true;
         }
@@ -414,14 +416,12 @@ fn move_piston(
         Vec::with_capacity(moved_blocks.len() + broken_blocks.len());
     let move_direction = if extend { dir } else { dir.opposite() };
 
-    // TODO: vanilla destroys unconditionally, don't fire a cancellable BlockBreakEvent here,
-    // a rejected break leaves the move partially applied and the moving piston overwrites it
-    // (cancel only through the piston extend/retract event)
+    // Vanilla destroys broken blocks unconditionally once the piston move has been accepted,
+    // so a cancellable BlockBreakEvent cannot leave residual blocks overwritten by moving pistons.
     for &broken_block_pos in broken_blocks.iter().rev() {
         let block_state = world.get_block_state(&broken_block_pos);
-        world.break_block(
+        world.break_block_unconditional(
             &broken_block_pos,
-            None,
             BlockFlags::NOTIFY_LISTENERS | BlockFlags::FORCE_STATE,
         );
         affected_block_states.push(block_state);

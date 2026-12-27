@@ -165,12 +165,12 @@ pub struct BedrockConfig {
 
 impl Default for BedrockConfig {
     fn default() -> Self {
-        let view_distance = NonZero::new(16).unwrap_or(NonZero::<u8>::MIN);
-        let simulation_distance = NonZero::new(16).unwrap_or(NonZero::<u8>::MIN);
+        let view_distance = NonZero::new(10).unwrap_or(NonZero::<u8>::MIN);
+        let simulation_distance = NonZero::new(10).unwrap_or(NonZero::<u8>::MIN);
         Self {
-            enabled: true,
+            enabled: false,
             online_mode: true,
-            max_players: 1000,
+            max_players: 20,
             view_distance,
             simulation_distance,
             compression: CompressionConfig::default(),
@@ -187,7 +187,15 @@ impl Default for BedrockConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::NetherNetConfig;
+    use super::{BedrockConfig, NetherNetConfig};
+
+    #[test]
+    fn bedrock_disabled_by_default_with_nethernet_transport_enabled() {
+        let config = BedrockConfig::default();
+        assert!(!config.enabled);
+        assert!(config.nethernet.enabled);
+        assert!(NetherNetConfig::default().enabled);
+    }
 
     #[test]
     fn empty_external_ip_uses_automatic_detection() {

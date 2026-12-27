@@ -18,12 +18,6 @@ struct GossipEntry {
     value: i32,
 }
 
-impl GossipEntry {
-    const fn weighted_value(self) -> i32 {
-        self.value.wrapping_mul(self.gossip_type.weight())
-    }
-}
-
 impl GossipContainer {
     #[must_use]
     pub fn new() -> Self {
@@ -140,6 +134,9 @@ impl GossipContainer {
     pub fn from_entries(entries: impl IntoIterator<Item = (Uuid, GossipType, i32)>) -> Self {
         let mut container = Self::new();
         for (target, gossip_type, value) in entries {
+            if value < DISCARD_THRESHOLD {
+                continue;
+            }
             container
                 .gossips
                 .entry(target)
@@ -165,23 +162,35 @@ impl GossipContainer {
         random: &mut impl rand::Rng,
         max_count: i32,
     ) -> Vec<GossipEntry> {
-        let entries: Vec<GossipEntry> = self.unpack().collect();
-        if entries.is_empty() {
+        if max_count <= 0 {
             return Vec::new();
         }
 
-        let mut ranges = vec![0; entries.len()];
+        let mut weighted: Vec<(GossipEntry, i32)> = Vec::new();
         let mut ranges_end: i32 = 0;
-        for (index, gossip) in entries.iter().enumerate() {
-            ranges_end = ranges_end.wrapping_add(gossip.weighted_value().wrapping_abs());
-            ranges[index] = ranges_end.wrapping_sub(1);
+        for gossip in self.unpack() {
+            let weight = gossip
+                .value
+                .saturating_mul(gossip.gossip_type.weight())
+                .saturating_abs();
+            if weight <= 0 {
+                continue;
+            }
+            ranges_end = ranges_end.saturating_add(weight);
+            weighted.push((gossip, ranges_end.saturating_sub(1)));
         }
 
-        let mut results = Vec::new();
+        if weighted.is_empty() || ranges_end <= 0 {
+            return Vec::new();
+        }
+
+        let mut results = Vec::with_capacity((max_count as usize).min(weighted.len()));
         for _ in 0..max_count {
             let choice = random.random_range(0..ranges_end);
-            let selected_index = ranges.partition_point(|range| *range < choice);
-            let entry = entries[selected_index];
+            let selected_index = weighted.partition_point(|(_, range_end)| *range_end < choice);
+            let Some(&(entry, _)) = weighted.get(selected_index) else {
+                continue;
+            };
             if !results.iter().any(|result: &GossipEntry| {
                 result.target == entry.target && result.gossip_type == entry.gossip_type
             }) {

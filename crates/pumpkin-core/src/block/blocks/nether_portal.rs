@@ -107,6 +107,19 @@ impl BlockBehaviour for NetherPortalBlock {
                 (bottom_pos.0.y + 1) as f64,
                 bottom_pos.0.z as f64 + 0.5,
             );
+            let spawn_bb = pumpkin_util::math::boundingbox::BoundingBox::new_from_pos(
+                spawn_pos.x,
+                spawn_pos.y,
+                spawn_pos.z,
+                &pumpkin_util::math::boundingbox::EntityDimensions::new(
+                    EntityType::ZOMBIFIED_PIGLIN.dimension[0],
+                    EntityType::ZOMBIFIED_PIGLIN.dimension[1],
+                    EntityType::ZOMBIFIED_PIGLIN.eye_height,
+                ),
+            );
+            if !args.world.is_space_empty(spawn_bb) {
+                return;
+            }
             let mob = from_type(
                 &EntityType::ZOMBIFIED_PIGLIN,
                 spawn_pos,

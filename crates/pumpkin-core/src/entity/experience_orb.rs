@@ -481,6 +481,7 @@ impl EntityBase for ExperienceOrbEntity {
     }
 
     fn tick(&self, caller: &dyn EntityBase, server: &Server) {
+        use rand::RngExt;
         let entity = &self.entity;
         entity.tick(caller, server);
         let bounding_box = entity.bounding_box.load();
@@ -495,8 +496,25 @@ impl EntityBase for ExperienceOrbEntity {
             .load()
             .is_space_empty(bounding_box.expand(-1.0e-7, -1.0e-7, -1.0e-7));
         self.entity.no_physics.store(no_physics, Ordering::Relaxed);
-        // TODO: isSubmergedIn
-        if !no_physics {
+        if entity.touching_water.load(Ordering::Relaxed) && entity.water_height.load() > 0.1 {
+            // Vanilla `ExperienceOrb.setUnderwaterMovement`
+            velo.x *= 0.99;
+            velo.z *= 0.99;
+            if velo.y < 0.06 {
+                velo.y += 5.0e-4;
+            }
+        } else if entity.touching_lava.load(Ordering::Relaxed) && entity.lava_height.load() > 0.1 {
+            // Vanilla lava bounce + burn sound (lava damage is applied by FlowingLava::on_entity_collision)
+            let mut rng = rand::rng();
+            velo.x = (rng.random::<f64>() - rng.random::<f64>()) * 0.2;
+            velo.y = 0.2;
+            velo.z = (rng.random::<f64>() - rng.random::<f64>()) * 0.2;
+            self.play_entity_sound(
+                pumpkin_data::sound::Sound::EntityGenericBurn,
+                0.4,
+                rng.random::<f32>().mul_add(0.4, 2.0),
+            );
+        } else if !no_physics {
             velo.y -= self.get_gravity();
         }
 
@@ -547,7 +565,7 @@ impl EntityBase for ExperienceOrbEntity {
         _source: Option<&dyn EntityBase>,
         cause: Option<&dyn EntityBase>,
     ) -> bool {
-        if self.entity.is_invulnerable_to(&damage_type, cause) {
+        if self.entity.is_removed() || self.entity.is_invulnerable_to(&damage_type, cause) {
             return false;
         }
 

@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PumpkinPreserve Management Panel</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div id="login-view" class="login-wrap hidden">
+    <div class="card login-card">
+      <h1 data-i18n="login_title">PumpkinPreserve Panel</h1>
+      <p class="muted" data-i18n="login_hint">Enter the access token from the startup logs or your custom password.</p>
+      <input id="login-secret" type="password" data-i18n-placeholder="login_placeholder" placeholder="Paste token or enter password" />
+      <button id="login-btn" class="btn primary" data-i18n="login_btn">Sign In</button>
+      <p id="login-err" class="err"></p>
+    </div>
+  </div>
+
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="brand" data-i18n="brand">PumpkinPreserve Panel</div>
+      <div class="top-actions">
+        <span id="status-pill" class="pill" data-i18n="status_running">Running</span>
+        <button id="logout-btn" class="btn ghost" data-i18n="logout_btn">Sign Out</button>
+      </div>
+    </header>
+
+    <div id="subserver-banner" class="warn-banner hidden" data-i18n="subserver_banner">
+      Proxy sub-server mode (networking.proxy.enabled = true) is active. Running the embedded panel on sub-servers is not recommended; you can disable it under Settings &amp; Rules.
+    </div>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="dashboard" data-i18n="tab_dashboard">Dashboard</button>
+      <button class="tab" data-tab="console" data-i18n="tab_console">Live Console</button>
+      <button class="tab" data-tab="players" data-i18n="tab_players">Players &amp; Access</button>
+      <button class="tab" data-tab="settings" data-i18n="tab_settings">Settings &amp; Rules</button>
+      <button class="tab" data-tab="files" data-i18n="tab_files">Files &amp; Plugins</button>
+      <button class="tab" data-tab="backups" data-i18n="tab_backups">Backups &amp; Tasks</button>
+    </nav>
+
+    <main class="content">
+      <section id="tab-dashboard" class="panel">
+        <div class="grid-4">
+          <div class="card metric"><span>TPS</span><strong id="m-tps">--</strong></div>
+          <div class="card metric"><span data-i18n="metric_mspt">MSPT (Avg / P95 / P99)</span><strong id="m-mspt">--</strong></div>
+          <div class="card metric"><span data-i18n="metric_players">Online Players</span><strong id="m-players">--</strong></div>
+          <div class="card metric"><span data-i18n="metric_uptime">Uptime</span><strong id="m-uptime">--</strong></div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3 data-i18n="chart_title">TPS / MSPT History</h3>
+            <svg id="sparkline" viewBox="0 0 400 100" class="spark"></svg>
+          </div>
+          <div class="card">
+            <h3 data-i18n="sys_actions_title">System Resources &amp; Quick Actions</h3>
+            <p><span data-i18n="label_cpu">CPU</span>: <strong id="m-cpu">--</strong></p>
+            <p><span data-i18n="label_mem">Memory</span>: <strong id="m-mem">--</strong></p>
+            <p><span data-i18n="label_disk">Disk</span>: <strong id="m-disk">--</strong></p>
+            <div class="btn-row">
+              <button class="btn" onclick="serverAction('save')" data-i18n="btn_save">Save World</button>
+              <button class="btn warn" onclick="serverAction('restart')" data-i18n="btn_restart">Restart</button>
+              <button class="btn danger" onclick="serverAction('stop')" data-i18n="btn_stop">Stop Server</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-console" class="panel hidden">
+        <div class="card">
+          <div id="console-output" class="console-box"></div>
+          <div class="console-input-row">
+            <input id="console-cmd" type="text" data-i18n-placeholder="console_placeholder" placeholder="Enter a server command (e.g. say Hello or list) and press Enter" />
+            <button id="console-send" class="btn primary" data-i18n="btn_send">Send</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-players" class="panel hidden">
+        <div class="grid-2">
+          <div class="card">
+            <h3 data-i18n="online_players_title">Online Players</h3>
+            <button class="btn" onclick="loadPlayers()" data-i18n="btn_refresh">Refresh</button>
+            <div id="players-list" class="list"></div>
+          </div>
+          <div class="card">
+            <h3 data-i18n="quick_player_title">Whitelist / OP / Moderation</h3>
+            <div class="form-row">
+              <input id="quick-player" data-i18n-placeholder="player_name_placeholder" placeholder="Player name" />
+              <button class="btn" onclick="runQuickPlayerCmd('whitelist add')" data-i18n="btn_whitelist_add">Whitelist Add</button>
+              <button class="btn" onclick="runQuickPlayerCmd('op')" data-i18n="btn_op">Op</button>
+              <button class="btn danger" onclick="runQuickPlayerCmd('kick')" data-i18n="btn_kick">Kick</button>
+              <button class="btn danger" onclick="runQuickPlayerCmd('ban')" data-i18n="btn_ban">Ban</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-settings" class="panel hidden">
+        <div class="card">
+          <h3 data-i18n="lang_title">Panel Language</h3>
+          <div class="form-row">
+            <select id="panel-lang">
+              <option value="en">English</option>
+              <option value="zh" id="opt-lang-zh">Chinese (Simplified)</option>
+            </select>
+          </div>
+          <hr />
+          <h3 data-i18n="common_settings_title">Common Settings (Restart Required)</h3>
+          <div class="form-grid">
+            <label><span data-i18n="lbl_motd">Server MOTD</span><input id="cfg-motd" /></label>
+            <label><span data-i18n="lbl_max_players">Max Players</span><input id="cfg-max-players" type="number" /></label>
+            <label><span data-i18n="lbl_view_dist">View Distance (view_distance)</span><input id="cfg-view" type="number" min="2" max="64" /></label>
+            <label><span data-i18n="lbl_sim_dist">Simulation Distance (simulation_distance)</span><input id="cfg-sim" type="number" min="2" max="64" /></label>
+            <label><span data-i18n="lbl_kb_reach">Entity Knockback Reach (4.0 default, 16.0+ for TNT cannons)</span><input id="cfg-kb" type="number" step="0.5" min="1" /></label>
+            <label><span data-i18n="lbl_panel_addr">Panel Bind Address</span><input id="cfg-panel-addr" /></label>
+          </div>
+          <div class="checks">
+            <label><input id="cfg-online" type="checkbox" /> <span data-i18n="chk_online">Online Mode (online_mode)</span></label>
+            <label><input id="cfg-bedrock" type="checkbox" /> <span data-i18n="chk_bedrock">Enable Bedrock Edition (disabled by default)</span></label>
+            <label><input id="cfg-proxy" type="checkbox" /> <span data-i18n="chk_proxy">Proxy Sub-Server Mode (Velocity / Proxy)</span></label>
+            <label><input id="cfg-serial" type="checkbox" /> <span data-i18n="chk_serial">Strict Vanilla Tick Order (strict_serial_tick_order)</span></label>
+            <label><input id="cfg-transfers" type="checkbox" /> <span data-i18n="chk_transfers">Accept Server Transfers (accepts_transfers)</span></label>
+            <label><input id="cfg-panel-en" type="checkbox" /> <span data-i18n="chk_panel_en">Enable Embedded Management Panel</span></label>
+          </div>
+          <div class="btn-row">
+            <button class="btn primary" onclick="saveSummary()" data-i18n="btn_save_settings">Save Settings</button>
+          </div>
+          <hr />
+          <h3 data-i18n="pass_title">Set Custom Login Password (Optional)</h3>
+          <div class="form-row">
+            <input id="new-pass" type="password" data-i18n-placeholder="pass_placeholder" placeholder="At least 8 characters" />
+            <button class="btn" onclick="setPassword()" data-i18n="btn_save_pass">Save Password</button>
+          </div>
+          <hr />
+          <h3 data-i18n="raw_toml_title">Advanced: Edit pumpkin.toml Directly</h3>
+          <textarea id="raw-toml" rows="14" class="code-area"></textarea>
+          <div class="btn-row">
+            <button class="btn" onclick="loadConfig()" data-i18n="btn_reload">Reload</button>
+            <button class="btn primary" onclick="saveRawToml()" data-i18n="btn_save_toml">Save pumpkin.toml</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-files" class="panel hidden">
+        <div class="grid-2">
+          <div class="card">
+            <h3><span data-i18n="file_browser_title">File Browser</span> (<span id="cur-path">/</span>)</h3>
+            <div class="btn-row">
+              <button class="btn" onclick="goUpDir()" data-i18n="btn_up_dir">Parent Folder</button>
+              <input id="upload-file" type="file" />
+              <button class="btn primary" onclick="uploadSelected()" data-i18n="btn_upload">Upload Here</button>
+            </div>
+            <div id="files-list" class="list"></div>
+          </div>
+          <div class="card">
+            <h3 data-i18n="editor_plugins_title">Text Editor / Plugins</h3>
+            <p class="muted" id="edit-file-path" data-i18n="editor_placeholder">Click a text file on the left to edit</p>
+            <textarea id="file-editor" rows="10" class="code-area"></textarea>
+            <button class="btn primary" onclick="saveCurrentFile()" data-i18n="btn_save_file">Save File</button>
+            <hr />
+            <h4 data-i18n="plugins_title">Installed Plugins (plugins/)</h4>
+            <div id="plugins-list" class="list"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-backups" class="panel hidden">
+        <div class="grid-2">
+          <div class="card">
+            <h3 data-i18n="backups_title">World Backups</h3>
+            <button class="btn primary" onclick="createBackup()" data-i18n="btn_create_backup">Create World Backup</button>
+            <div id="backups-list" class="list"></div>
+          </div>
+          <div class="card">
+            <h3 data-i18n="tasks_title">Scheduled Tasks</h3>
+            <div class="form-grid">
+              <label><span data-i18n="lbl_task_name">Task Name</span><input id="t-name" data-i18n-placeholder="task_name_placeholder" placeholder="e.g. Hourly Auto Backup" /></label>
+              <label><span data-i18n="lbl_task_action">Action</span>
+                <select id="t-action">
+                  <option value="save" data-i18n="act_save">Save World (save-all)</option>
+                  <option value="backup" data-i18n="act_backup">Backup World (.zip)</option>
+                  <option value="broadcast" data-i18n="act_broadcast">Broadcast (say)</option>
+                  <option value="command" data-i18n="act_command">Run Command</option>
+                  <option value="restart" data-i18n="act_restart">Restart Server</option>
+                </select>
+              </label>
+              <label><span data-i18n="lbl_task_interval">Interval Minutes (0 for daily time)</span><input id="t-interval" type="number" value="60" /></label>
+              <label><span data-i18n="lbl_task_daily">Daily UTC Time (HH:MM)</span><input id="t-daily" data-i18n-placeholder="task_daily_placeholder" placeholder="e.g. 04:00" /></label>
+              <label><span data-i18n="lbl_task_payload">Payload (message / command)</span><input id="t-payload" /></label>
+            </div>
+            <button class="btn primary" onclick="addTask()" data-i18n="btn_add_task">Add Task</button>
+            <div id="tasks-list" class="list"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

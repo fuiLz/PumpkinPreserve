@@ -14,6 +14,7 @@ LegalCopyright = "Copyright © 2026 Aleksander Medvedev"
 
 [dependencies]
 pumpkin-core.workspace = true
+pumpkin-panel.workspace = true
 pumpkin-wasm-host.workspace = true
 pumpkin-config.workspace = true
 pumpkin-data = { workspace = true, features = ["default"] }
@@ -25,6 +26,7 @@ rayon.workspace = true
 clap.workspace = true
 colored.workspace = true
 terminal_size.workspace = true
+toml.workspace = true
 zip.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }

@@ -57,6 +57,9 @@ pub struct DedicatedServerOptions {
     pub init_settings: bool,
     #[arg(long = "force-upgrade", alias = "forceUpgrade")]
     pub force_upgrade: bool,
+    /// Internal option used during self-restart to wait briefly for the previous PID to exit.
+    #[arg(long = "wait-pid", hide = true)]
+    pub wait_pid: Option<u32>,
 }
 
 fn parse_dedicated_args(
@@ -70,7 +73,7 @@ fn parse_dedicated_args(
             .split_once('=')
             .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
         match flag {
-            "--convert-world" => {
+            "--convert-world" | "--wait-pid" => {
                 known.push(arg);
                 if !inline_value {
                     known.extend(args.next_if(|value| !value.starts_with('-')));

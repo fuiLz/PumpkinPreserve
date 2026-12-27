@@ -80,7 +80,7 @@ interval_secs = 600
     );
     assert_eq!(config.advanced.networking.java.motd, "Family server");
     assert_eq!(config.advanced.networking.java.view_distance.get(), 8);
-    assert_eq!(config.advanced.networking.java.max_players, 1000);
+    assert_eq!(config.advanced.networking.java.max_players, 20);
     assert_eq!(config.advanced.networking.java.compression.info.level, 4);
     assert_eq!(
         config.advanced.networking.java.compression.info.threshold,
@@ -95,7 +95,7 @@ interval_secs = 600
         anvil.compression.algorithm,
         pumpkin_config::chunk::Compression::ZLib
     ));
-    assert!(config.telemetry.enabled);
+    assert!(!config.telemetry.enabled);
     assert_eq!(config.telemetry.interval_secs, 600);
     assert_eq!(unchanged, source);
     Ok(())

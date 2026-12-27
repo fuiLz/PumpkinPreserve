@@ -8207,22 +8207,31 @@ impl Player {
     }
 
     pub fn apply_mending_from_xp(&self, mut xp: i32) -> i32 {
-        while xp > 0 {
-            let mut candidates: Vec<(usize, EquipmentSlot, ItemStack)> = Vec::new();
+        use rand::RngExt;
 
-            let selected_slot = self.inventory.get_selected_slot() as usize;
-            let mut slot_pairs: Vec<(usize, EquipmentSlot)> = vec![
-                (selected_slot, EquipmentSlot::MAIN_HAND),
-                (PlayerInventory::OFF_HAND_SLOT, EquipmentSlot::OFF_HAND),
-            ];
-            for (slot_index, slot) in self.inventory.equipment_slots.iter() {
-                if slot.is_armor_slot() {
-                    slot_pairs.push((*slot_index, slot.clone()));
-                }
+        if xp <= 0 {
+            return xp;
+        }
+
+        let selected_slot = self.inventory.get_selected_slot() as usize;
+        let mut slot_pairs: Vec<(usize, EquipmentSlot)> = Vec::with_capacity(6);
+        slot_pairs.push((selected_slot, EquipmentSlot::MAIN_HAND));
+        slot_pairs.push((PlayerInventory::OFF_HAND_SLOT, EquipmentSlot::OFF_HAND));
+        for (slot_index, slot) in self.inventory.equipment_slots.iter() {
+            if slot.is_armor_slot() {
+                slot_pairs.push((*slot_index, slot.clone()));
             }
+        }
 
-            for (slot_index, equipment_slot) in slot_pairs {
-                let stack = self.inventory.get_slot(slot_index);
+        let mut candidates: Vec<(usize, EquipmentSlot, ItemStack)> = Vec::with_capacity(6);
+        let mut rng = rand::rng();
+        let mut needs_full_sync = false;
+
+        while xp > 0 {
+            candidates.clear();
+
+            for (slot_index, equipment_slot) in &slot_pairs {
+                let stack = self.inventory.get_slot(*slot_index);
                 if stack.get_damage() > 0
                     && stack.is_damageable()
                     && !stack.is_unbreakable()
@@ -8234,20 +8243,15 @@ impl Player {
                             })
                         })
                 {
-                    candidates.push((slot_index, equipment_slot, stack));
+                    candidates.push((*slot_index, equipment_slot.clone(), stack));
                 }
             }
 
             if candidates.is_empty() {
-                return xp;
+                break;
             }
 
-            let idx = pumpkin_util::random::RandomImpl::next_bounded_i32(
-                &mut pumpkin_util::random::xoroshiro128::Xoroshiro::from_seed(
-                    pumpkin_util::random::get_seed(),
-                ),
-                candidates.len() as i32,
-            ) as usize;
+            let idx = rng.random_range(0..candidates.len());
             let (slot_index, equipment_slot, mut stack) = candidates.swap_remove(idx);
 
             let to_repair =
@@ -8257,7 +8261,8 @@ impl Player {
                 .max(0.0) as i32;
             let repair = to_repair.min(stack.get_damage());
             if repair <= 0 {
-                return 0;
+                xp = 0;
+                break;
             }
             let remaining = xp - (i64::from(repair) * i64::from(xp) / i64::from(to_repair)) as i32;
 
@@ -8274,7 +8279,7 @@ impl Player {
                     };
                 event = server.plugin_manager.fire_blocking(&server, event);
                 if event.cancelled {
-                    return xp;
+                    break;
                 }
             }
 
@@ -8282,16 +8287,23 @@ impl Player {
             let updated_stack = stack.clone();
             self.inventory.set_slot(slot_index, updated_stack.clone());
 
-            self.try_send_slot_set_packet(&CSetPlayerInventory::new(
-                (slot_index as i32).into(),
-                &ItemStackSerializer::from(updated_stack.clone()),
-            ));
-            self.sync_inventory_to_client();
+            if slot_index < PlayerInventory::MAIN_SIZE {
+                self.try_send_slot_set_packet(&CSetPlayerInventory::new(
+                    (slot_index as i32).into(),
+                    &ItemStackSerializer::from(updated_stack.clone()),
+                ));
+            } else {
+                needs_full_sync = true;
+            }
 
             self.living_entity
                 .send_equipment_changes(&[(equipment_slot, updated_stack)]);
 
             xp = remaining;
+        }
+
+        if needs_full_sync {
+            self.sync_inventory_to_client();
         }
 
         xp

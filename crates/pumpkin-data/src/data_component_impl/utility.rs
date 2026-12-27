@@ -738,6 +738,7 @@ impl BundleContentsImpl {
     }
 
     pub fn read_data(tag: &NbtTag) -> Option<Self> {
+        let _guard = super::block_entity::enter_container_nesting("BundleContentsImpl")?;
         let mut items = Vec::new();
         if let NbtTag::List(l) = tag {
             for item_tag in l {

@@ -291,6 +291,54 @@ struct PendingPortalTeleport {
 }
 
 /// Pumpkin's own world data, empty when missing or unreadable.
+const PORTAL_TICKETS_FILE: &str = "portal_tickets";
+
+fn read_portal_tickets(
+    dimension_folder: &std::path::Path,
+    world_age: i64,
+) -> FxHashMap<Vector2<i32>, i64> {
+    let mut tickets = FxHashMap::default();
+    let Ok(Some(data)) = pumpkin_world::world_info::data_files::read_saved_data(
+        dimension_folder,
+        PORTAL_TICKETS_FILE,
+    ) else {
+        return tickets;
+    };
+    let Some(list) = data.get_list("Tickets") else {
+        return tickets;
+    };
+    for tag in list {
+        if let pumpkin_nbt::tag::NbtTag::Compound(entry) = tag
+            && let (Some(x), Some(z), Some(remaining)) = (
+                entry.get_int("X"),
+                entry.get_int("Z"),
+                entry.get_long("RemainingTicks"),
+            )
+            && remaining > 0
+        {
+            tickets.insert(Vector2::new(x, z), world_age.saturating_add(remaining));
+        }
+    }
+    tickets
+}
+
+fn encode_portal_tickets(tickets: &FxHashMap<Vector2<i32>, i64>, now: i64) -> NbtCompound {
+    let mut root = NbtCompound::new();
+    let mut entries = Vec::new();
+    for (&pos, &expires) in tickets {
+        let remaining = expires.saturating_sub(now);
+        if remaining > 0 {
+            let mut entry = NbtCompound::new();
+            entry.put_int("X", pos.x);
+            entry.put_int("Z", pos.y);
+            entry.put_long("RemainingTicks", remaining);
+            entries.push(pumpkin_nbt::tag::NbtTag::Compound(entry));
+        }
+    }
+    root.put_list("Tickets", entries);
+    root
+}
+
 fn read_custom_data(level: &Level) -> NbtCompound {
     let path = level
         .level_folder
@@ -401,6 +449,8 @@ pub struct World {
     pub portal_poi: std::sync::Mutex<portal::PortalPoiStorage>,
     pending_portal_teleports: crossbeam::queue::SegQueue<PendingPortalTeleport>,
     portal_tickets: std::sync::Mutex<FxHashMap<Vector2<i32>, i64>>,
+    /// Per-world redstone torch recent toggle timestamps (replaces global static map).
+    pub(crate) redstone_torch_toggles: std::sync::Mutex<FxHashMap<BlockPos, Vec<u64>>>,
     pending_mounts: crossbeam::queue::SegQueue<(i32, Uuid)>,
     poi_chunk_receiver: std::sync::Mutex<Receiver<(ChunkPos, Weak<ChunkData>)>>,
     /// Villager job sites and their current owners.
@@ -565,12 +615,16 @@ impl World {
         let forced_chunks: FxHashSet<_> =
             read_forced_chunks(dimension_folder).into_iter().collect();
         let raids = raid::Raids::from_save_data(read_raids(dimension_folder));
+        let portal_tickets = read_portal_tickets(dimension_folder, level_time.world_age);
         let mut chunk_loading = level
             .chunk_loading
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for &pos in &forced_chunks {
             chunk_loading.add_force_ticket(pos);
+        }
+        for &pos in portal_tickets.keys() {
+            chunk_loading.add_ticket(pos, Self::PORTAL_TICKET_LEVEL);
         }
         chunk_loading.send_change();
         drop(chunk_loading);
@@ -611,7 +665,8 @@ impl World {
             spawning_chunks: std::sync::Mutex::new(Vec::new()),
             portal_poi: std::sync::Mutex::new(portal_poi),
             pending_portal_teleports: crossbeam::queue::SegQueue::new(),
-            portal_tickets: std::sync::Mutex::default(),
+            portal_tickets: std::sync::Mutex::new(portal_tickets),
+            redstone_torch_toggles: std::sync::Mutex::default(),
             pending_mounts: crossbeam::queue::SegQueue::new(),
             poi_chunk_receiver: std::sync::Mutex::new(poi_chunk_receiver),
             wandering_trader_spawner: wandering_trader_spawner::WanderingTraderSpawner::default(),
@@ -1228,23 +1283,31 @@ impl World {
 
     fn collect_portal_chunks(&self, active: &mut FxHashSet<Vector2<i32>>) {
         let now = self.get_world_age();
-        self.portal_tickets
+        let mut expired = Vec::new();
+        let mut tickets = self
+            .portal_tickets
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|center, expires| {
-                if now >= *expires {
-                    let mut loading = self
-                        .level
-                        .chunk_loading
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    loading.remove_ticket(*center, Self::PORTAL_TICKET_LEVEL);
-                    loading.send_change();
-                    return false;
-                }
-                active.extend(Self::portal_chunks(*center));
-                true
-            });
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tickets.retain(|center, expires| {
+            if now >= *expires {
+                expired.push(*center);
+                return false;
+            }
+            active.extend(Self::portal_chunks(*center));
+            true
+        });
+        drop(tickets);
+        if !expired.is_empty() {
+            let mut loading = self
+                .level
+                .chunk_loading
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for center in expired {
+                loading.remove_ticket(center, Self::PORTAL_TICKET_LEVEL);
+            }
+            loading.send_change();
+        }
     }
 
     pub(crate) fn queue_portal_teleport(
@@ -2370,8 +2433,12 @@ impl World {
         );
         // Collected ticks leave their chunk, so it must stay loaded until they ran.
         let unloads = self.level.hold_unloads();
-        self.level
-            .get_tick_data(&mut tick_data, &active_chunks, random_tick_speed);
+        self.level.get_tick_data_with_order(
+            &mut tick_data,
+            &active_chunks,
+            random_tick_speed,
+            self.strict_serial_tick_order(),
+        );
 
         // 1. Block ticks, then fluid ticks, one at a time in collected order (vanilla
         // `ServerLevel.tick`). Redstone depends on this order.
@@ -5368,7 +5435,17 @@ impl World {
         cause: Option<&Arc<Player>>,
         flags: BlockFlags,
     ) -> Option<BlockStateId> {
-        self.break_block_inner(position, cause, flags, None, None, None)
+        self.break_block_inner(position, cause, flags, None, None, None, true)
+    }
+
+    /// Destroys a block unconditionally without firing a cancellable `BlockBreakEvent`
+    /// (used by pistons after the piston move itself has already been permitted).
+    pub(crate) fn break_block_unconditional(
+        self: &Arc<Self>,
+        position: &BlockPos,
+        flags: BlockFlags,
+    ) -> Option<BlockStateId> {
+        self.break_block_inner(position, None, flags, None, None, None, false)
     }
 
     /// Direct player mining, excluding secondary breaks such as the other half of a door.
@@ -5386,6 +5463,7 @@ impl World {
             None,
             Some(player.as_ref()),
             Some(tool),
+            true,
         )
     }
 
@@ -5401,7 +5479,7 @@ impl World {
         if !self.is_in_build_limit(*position) {
             return None;
         }
-        self.break_block_inner(position, None, flags, Some(expected), breaker, None)
+        self.break_block_inner(position, None, flags, Some(expected), breaker, None, true)
     }
 
     fn reject_protected_break(&self, cause: Option<&Arc<Player>>, position: &BlockPos) -> bool {
@@ -5452,6 +5530,7 @@ impl World {
         Some(broken_block_state)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn break_block_inner(
         self: &Arc<Self>,
         position: &BlockPos,
@@ -5460,6 +5539,7 @@ impl World {
         expected: Option<BlockStateId>,
         breaker: Option<&dyn EntityBase>,
         mining_tool: Option<&ItemStack>,
+        fire_break_event: bool,
     ) -> Option<BlockStateId> {
         if self.reject_protected_break(cause, position) {
             return None;
@@ -5472,8 +5552,11 @@ impl World {
 
         let mut flags = flags;
         let state_id = broken_block_state.id;
-        let (experience, heart) =
-            self.fire_block_break_event(position, broken_block, state_id, cause, &mut flags)?;
+        let (experience, heart) = if fire_break_event {
+            self.fire_block_break_event(position, broken_block, state_id, cause, &mut flags)?
+        } else {
+            (0, None)
+        };
         let state = self.will_destroy(
             position,
             broken_block_state,
@@ -7170,10 +7253,25 @@ impl World {
                 .to_save_data()
         };
         let snapshot = self.snapshot_dragon_fight(save_all_entities).await;
+        let now = self.get_world_age();
+        let portal_tickets_nbt = {
+            let tickets = self
+                .portal_tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            encode_portal_tickets(&tickets, now)
+        };
         let folder = self.level.level_folder.dim_folder.clone();
         tokio::task::spawn_blocking(move || {
             let raids = pumpkin_world::world_info::data_files::write_raids(&folder, &raids_data)
                 .map_err(|err| format!("Failed to save raids: {err}"));
+            if let Err(err) = pumpkin_world::world_info::data_files::write_saved_data(
+                &folder,
+                PORTAL_TICKETS_FILE,
+                portal_tickets_nbt,
+            ) {
+                warn!("Failed to save portal tickets: {err}");
+            }
             if let Some(data) = snapshot? {
                 pumpkin_world::world_info::data_files::write_saved_data(
                     &folder,

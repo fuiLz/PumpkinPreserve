@@ -1,5 +1,7 @@
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, OnceLock};
 
 use crate::block::blocks::weathering_copper;
 use crate::block::entities::BlockEntity;
@@ -215,33 +217,107 @@ pub(crate) fn unpack_loot_table(
     entity: &Arc<dyn BlockEntity>,
     player: Option<&Player>,
 ) {
-    // Fired before the loot lock -> a handler reading this chest would unpack it again.
-    // A cancel still clears the key, the chest just stays empty.
-    // TODO let `LootGenerateEvent` carry the container, context and generated items so a plugin can edit the loot.
-    // TODO concurrent first unpacks on different threads each fire the event, only the one that takes the
-    // key decides. One event per unpack needs an "unpacking" loot state that other threads wait on.
+    unpack_loot_table_ref(world, entity.as_ref(), player);
+}
+
+type LootContainerKey = (usize, BlockPos);
+
+static IN_FLIGHT_UNPACK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static IN_FLIGHT_UNPACKS: OnceLock<Mutex<HashMap<LootContainerKey, Arc<(Mutex<bool>, Condvar)>>>> =
+    OnceLock::new();
+
+fn in_flight_unpacks() -> &'static Mutex<HashMap<LootContainerKey, Arc<(Mutex<bool>, Condvar)>>> {
+    IN_FLIGHT_UNPACKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InFlightUnpackGuard {
+    key: LootContainerKey,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for InFlightUnpackGuard {
+    fn drop(&mut self) {
+        {
+            let mut map = in_flight_unpacks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&self.key);
+            IN_FLIGHT_UNPACK_COUNT.fetch_sub(1, Ordering::Release);
+        }
+        let (done_lock, cvar) = &*self.done;
+        {
+            let mut done = done_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *done = true;
+        }
+        cvar.notify_all();
+    }
+}
+
+pub(crate) fn unpack_loot_table_ref<E: BlockEntity + ?Sized>(
+    world: &World,
+    entity: &E,
+    player: Option<&Player>,
+) {
+    if IN_FLIGHT_UNPACK_COUNT.load(Ordering::Acquire) == 0 && !entity.has_loot_table() {
+        return;
+    }
     let chest = (std::ptr::from_ref(world) as usize, entity.get_position());
-    // A handler reading this chest lands here again: it stays packed, the outer call decides.
     if LOOT_EVENT_DISPATCH.with_borrow(|chests| chests.contains(&chest)) {
         return;
     }
-    let cancelled_key = entity.loot_table_key().filter(|key| {
-        let _dispatch = LootEventDispatch::enter(chest);
-        world.cancelled_by_plugin(|| LootGenerateEvent::new(key.clone()))
-    });
+    let in_flight = loop {
+        let existing = {
+            let mut map = in_flight_unpacks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = map.get(&chest) {
+                Arc::clone(existing)
+            } else {
+                if !entity.has_loot_table() {
+                    return;
+                }
+                let done = Arc::new((Mutex::new(false), Condvar::new()));
+                map.insert(chest, Arc::clone(&done));
+                IN_FLIGHT_UNPACK_COUNT.fetch_add(1, Ordering::Release);
+                break InFlightUnpackGuard { key: chest, done };
+            }
+        };
+        let (done_lock, cvar) = &*existing;
+        let mut done = done_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*done {
+            done = cvar
+                .wait(done)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    };
     let mut unpacked = None;
     entity.unpack_loot_table_with(&mut |loot_key, seed| {
-        // The cancel only covers the key the event saw.
-        let items = if cancelled_key.as_deref() == Some(loot_key.as_str()) {
-            Vec::new()
+        // Key has been atomically taken before this closure runs, so concurrent first
+        // unpacks can never fire duplicate `LootGenerateEvent`s.
+        let generated = generate_chest_loot(world, entity, player, &loot_key, seed);
+        let _dispatch = LootEventDispatch::enter(chest);
+        let items = if let Some(server) = world.server.upgrade() {
+            let event = server.plugin_manager.fire_blocking(
+                &server,
+                LootGenerateEvent::with_loot(loot_key.clone(), generated),
+            );
+            if event.cancelled {
+                Vec::new()
+            } else {
+                event.loot
+            }
         } else {
-            generate_chest_loot(world, entity, player, &loot_key, seed)
+            generated
         };
         unpacked = Some(loot_key);
         items
     });
+    drop(in_flight);
     // Outside the loot lock: advancement handlers must not run while it is held.
-    // TODO vanilla `CriteriaTriggers.GENERATE_LOOT` runs before `setLootTable(null)` and `LootTable.fill`.
     if let (Some(player), Some(loot_key)) = (player, unpacked) {
         player.trigger_advancement(
             crate::entity::player::advancement::trigger::AdvancementTrigger::PlayerGeneratesContainerLoot {
@@ -251,9 +327,9 @@ pub(crate) fn unpack_loot_table(
     }
 }
 
-fn generate_chest_loot(
+fn generate_chest_loot<E: BlockEntity + ?Sized>(
     world: &World,
-    entity: &Arc<dyn BlockEntity>,
+    entity: &E,
     player: Option<&Player>,
     loot_key: &str,
     seed: i64,

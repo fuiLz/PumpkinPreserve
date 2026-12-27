@@ -177,6 +177,44 @@ fn transcode_chunks<Src: RegionFile, Dst: RegionFile>(
     Ok(count)
 }
 
+fn archive_source_file(src_path: &Path) -> Result<PathBuf, std::io::Error> {
+    let Some(parent) = src_path.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source region path has no parent directory",
+        ));
+    };
+    let Some(file_name) = src_path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source region path has no file name",
+        ));
+    };
+    let backup_dir = parent.join("converted_backup");
+    std::fs::create_dir_all(&backup_dir)?;
+
+    let mut candidate = backup_dir.join(file_name);
+    if candidate.exists() {
+        let base = file_name.to_string_lossy();
+        let mut suffix: u32 = 1;
+        loop {
+            candidate = backup_dir.join(format!("{base}.{suffix}"));
+            if !candidate.exists() {
+                break;
+            }
+            suffix = suffix.checked_add(1).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "exhausted backup filename suffixes",
+                )
+            })?;
+        }
+    }
+
+    std::fs::rename(src_path, &candidate)?;
+    Ok(candidate)
+}
+
 fn convert_into_dst<Dst: RegionFile>(
     src_path: &Path,
     src_format: RegionFormat,
@@ -187,6 +225,13 @@ fn convert_into_dst<Dst: RegionFile>(
     remove_source: bool,
 ) -> Result<usize, ChunkConversionError> {
     if src_path == dst_path {
+        return Ok(0);
+    }
+
+    // In non-destructive startup migration (`remove_source == false`), never overwrite
+    // an existing destination region file: clock skew or copied saves could make an older
+    // `.mca` appear newer than an active `.pump` file.
+    if !remove_source && dst_path.exists() {
         return Ok(0);
     }
 
@@ -202,9 +247,7 @@ fn convert_into_dst<Dst: RegionFile>(
     let count = match src_format {
         RegionFormat::Anvil => {
             let src = AnvilRegion::open(src_path, region)?;
-            if remove_source {
-                external_files = src.external_chunk_paths();
-            }
+            external_files = src.external_chunk_paths();
             transcode_chunks(
                 &src,
                 &mut dst,
@@ -247,6 +290,18 @@ fn convert_into_dst<Dst: RegionFile>(
             {
                 warn!(
                     "Failed to remove external chunk {}: {err}",
+                    external.display()
+                );
+            }
+        }
+    } else {
+        archive_source_file(src_path)?;
+        for external in external_files {
+            if let Err(err) = archive_source_file(&external)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(
+                    "Failed to archive external chunk {}: {err}",
                     external.display()
                 );
             }
@@ -950,5 +1005,87 @@ mod tests {
         // Second run is a no-op.
         let second = upgrade_pump_world(dir.path()).unwrap();
         assert_eq!(second, ConversionStats::default());
+    }
+
+    #[test]
+    fn non_destructive_conversion_archives_source_and_allows_safe_switch_back() {
+        let dir = TempDir::new().unwrap();
+        let region_dir = dir.path().join("region");
+        std::fs::create_dir_all(&region_dir).unwrap();
+        let coords = Vector2::new(0, 0);
+        let anvil_cfg = AnvilChunkConfig::default();
+
+        // 1. Start with an Anvil region containing original payload.
+        let mca_name = AnvilRegion::file_name(coords);
+        let mca_path = region_dir.join(&mca_name);
+        let original_payload = Bytes::from(vec![0x11; 512]);
+        let mut anvil = AnvilRegion::open(&mca_path, coords).unwrap();
+        anvil.stage_chunk(
+            0,
+            AnvilRegion::encode_chunk(original_payload.clone(), &anvil_cfg).unwrap(),
+        );
+        anvil.flush(true).unwrap();
+        drop(anvil);
+
+        // 2. Non-destructive switch Anvil -> Pump archives .mca into converted_backup/.
+        let stats = convert_folder(&region_dir, &ChunkConfig::Pump, false).unwrap();
+        assert_eq!(stats.regions_converted, 1);
+        assert_eq!(stats.chunks_converted, 1);
+        assert!(!mca_path.exists());
+        let pump_name = PumpFile::file_name(coords);
+        let pump_path = region_dir.join(&pump_name);
+        assert!(pump_path.exists());
+
+        let backup_dir = region_dir.join("converted_backup");
+        let archived_mca = backup_dir.join(&mca_name);
+        assert!(archived_mca.exists());
+        let archived_anvil = AnvilRegion::open(&archived_mca, coords).unwrap();
+        assert_eq!(
+            AnvilRegion::decode_chunk(archived_anvil.read_chunk(0).unwrap().unwrap()).unwrap(),
+            original_payload
+        );
+        drop(archived_anvil);
+
+        // 3. Simulate gameplay updates written to the active .pump file.
+        let updated_payload = Bytes::from(vec![0x22; 512]);
+        let mut pump = PumpFile::open(&pump_path, coords).unwrap();
+        pump.stage_chunk(
+            0,
+            PumpFile::encode_chunk(updated_payload.clone(), &()).unwrap(),
+        );
+        pump.flush(true).unwrap();
+        drop(pump);
+
+        // 4. Switch back Pump -> Anvil: must convert from the updated .pump, not load stale .mca.
+        let stats = convert_folder(&region_dir, &ChunkConfig::Anvil(anvil_cfg), false).unwrap();
+        assert_eq!(stats.regions_converted, 1);
+        assert_eq!(stats.chunks_converted, 1);
+        assert!(!pump_path.exists());
+        assert!(mca_path.exists());
+        assert!(backup_dir.join(&pump_name).exists());
+
+        let reopened_anvil = AnvilRegion::open(&mca_path, coords).unwrap();
+        assert_eq!(
+            AnvilRegion::decode_chunk(reopened_anvil.read_chunk(0).unwrap().unwrap()).unwrap(),
+            updated_payload
+        );
+        drop(reopened_anvil);
+
+        // 5. Switching Anvil -> Pump a second time must not overwrite the first archived .mca.
+        let stats = convert_folder(&region_dir, &ChunkConfig::Pump, false).unwrap();
+        assert_eq!(stats.regions_converted, 1);
+        assert!(archived_mca.exists());
+        let archived_mca_second = backup_dir.join(format!("{mca_name}.1"));
+        assert!(archived_mca_second.exists());
+        let first_backup = AnvilRegion::open(&archived_mca, coords).unwrap();
+        assert_eq!(
+            AnvilRegion::decode_chunk(first_backup.read_chunk(0).unwrap().unwrap()).unwrap(),
+            original_payload
+        );
+        let second_backup = AnvilRegion::open(&archived_mca_second, coords).unwrap();
+        assert_eq!(
+            AnvilRegion::decode_chunk(second_backup.read_chunk(0).unwrap().unwrap()).unwrap(),
+            updated_payload
+        );
     }
 }

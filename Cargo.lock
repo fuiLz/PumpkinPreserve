@@ -3040,6 +3040,7 @@ dependencies = [
  "pumpkin-core",
  "pumpkin-data",
  "pumpkin-gametest",
+ "pumpkin-panel",
  "pumpkin-util",
  "pumpkin-wasm-host",
  "pumpkin-world",
@@ -3048,6 +3049,7 @@ dependencies = [
  "tempfile",
  "terminal_size",
  "tokio",
+ "toml",
  "tracing",
  "zip",
 ]
@@ -3367,6 +3369,30 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "pumpkin-panel"
+version = "0.3.1+26.4.1-26.70"
+dependencies = [
+ "axum",
+ "futures",
+ "hex",
+ "hmac 0.13.0",
+ "pumpkin-config",
+ "pumpkin-core",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "sysinfo",
+ "tempfile",
+ "time",
+ "tokio",
+ "toml",
+ "tracing",
+ "zip",
 ]
 
 [[package]]

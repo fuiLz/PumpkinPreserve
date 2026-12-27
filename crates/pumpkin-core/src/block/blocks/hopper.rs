@@ -56,6 +56,11 @@ type HopperLikeProperties = pumpkin_data::block_properties::HopperLikeProperties
 
 impl BlockBehaviour for HopperBlock {
     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
+        // Fast-path: hoppers only pull ItemEntities on collision, avoiding block-entity lookup
+        // and downcast for players/mobs/projectiles.
+        if args.entity.get_item_entity().is_none() {
+            return;
+        }
         if let Some(block_entity) = args.world.get_block_entity(args.position)
             && let Some(hopper) = block_entity.as_any().downcast_ref::<HopperBlockEntity>()
         {
@@ -88,6 +93,13 @@ impl BlockBehaviour for HopperBlock {
         args: GetScreenHandlerFactoryArgs<'_>,
     ) -> Option<Box<dyn ScreenHandlerFactory>> {
         let block_entity = args.world.get_block_entity(args.position)?;
+        if args.player.gamemode.load() != pumpkin_util::GameMode::Spectator {
+            crate::block::blocks::chests::unpack_loot_table(
+                args.world,
+                &block_entity,
+                Some(args.player),
+            );
+        }
         let inventory = block_entity.get_inventory()?;
         Some(Box::new(HopperBlockScreenFactory(inventory)))
     }

@@ -1,5 +1,7 @@
 use crate::VarInt;
-use crate::codec::data_component::{DataComponentCodec, deserialize, serialize};
+use crate::codec::data_component::{
+    DataComponentCodec, deserialize, is_network_synchronized, serialize,
+};
 use crate::ser::{NetworkReadExt, NetworkWriteExt, ReadingError, WritingError};
 use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::{
@@ -24,7 +26,10 @@ fn item_component_counts(stack: &ItemStack) -> Result<(VarInt, VarInt), WritingE
     let mut to_add: usize = 0;
     let mut to_remove: usize = 0;
 
-    for (_, data) in &stack.patch {
+    for (id, data) in &stack.patch {
+        if !is_network_synchronized(*id) {
+            continue;
+        }
         if data.is_none() {
             to_remove += 1;
         } else {
@@ -64,6 +69,9 @@ fn serialize_item_stack_with_id(
             write.put_var_int(&to_remove)?;
 
             for (id, data) in &stack.patch {
+                if !is_network_synchronized(*id) {
+                    continue;
+                }
                 if let Some(data) = data {
                     write.put_var_int(&VarInt(i32::from(id.to_id())))?;
                     serialize(*id, data.as_ref(), write)?;
@@ -71,6 +79,9 @@ fn serialize_item_stack_with_id(
             }
 
             for (id, data) in &stack.patch {
+                if !is_network_synchronized(*id) {
+                    continue;
+                }
                 if data.is_none() {
                     write.put_var_int(&VarInt(i32::from(id.to_id())))?;
                 }
@@ -129,6 +140,9 @@ fn serialize_length_prefixed_item_stack_with_id(
             write.put_var_int(&to_remove)?;
 
             for (id, data) in &stack.patch {
+                if !is_network_synchronized(*id) {
+                    continue;
+                }
                 if let Some(data) = data {
                     write.put_var_int(&VarInt(i32::from(id.to_id())))?;
                     let mut comp_buf = Vec::new();
@@ -139,6 +153,9 @@ fn serialize_length_prefixed_item_stack_with_id(
             }
 
             for (id, data) in &stack.patch {
+                if !is_network_synchronized(*id) {
+                    continue;
+                }
                 if data.is_none() {
                     write.put_var_int(&VarInt(i32::from(id.to_id())))?;
                 }
@@ -160,7 +177,7 @@ fn serialize_item_cost_with_id(
     let component_count = stack
         .patch
         .iter()
-        .filter(|(_, data)| data.is_some())
+        .filter(|(id, data)| is_network_synchronized(*id) && data.is_some())
         .count();
     let component_count = i32::try_from(component_count)
         .map_err(|_| WritingError::Message("Too many item cost components".into()))?;
@@ -169,6 +186,9 @@ fn serialize_item_cost_with_id(
     write.put_var_int(&VarInt::from(stack.item_count))?;
     write.put_var_int(&VarInt(component_count))?;
     for (id, data) in &stack.patch {
+        if !is_network_synchronized(*id) {
+            continue;
+        }
         if let Some(data) = data {
             write.put_var_int(&VarInt(i32::from(id.to_id())))?;
             serialize(*id, data.as_ref(), write)?;
@@ -660,6 +680,9 @@ impl ItemStackSerializer<'_> {
         write.put_var_int(&to_remove)?;
 
         for (id, data) in &self.0.patch {
+            if !is_network_synchronized(*id) {
+                continue;
+            }
             if let Some(data) = data {
                 write.put_var_int(&VarInt(i32::from(id.to_id())))?;
                 serialize(*id, data.as_ref(), write)?;
@@ -667,6 +690,9 @@ impl ItemStackSerializer<'_> {
         }
 
         for (id, data) in &self.0.patch {
+            if !is_network_synchronized(*id) {
+                continue;
+            }
             if data.is_none() {
                 write.put_var_int(&VarInt(i32::from(id.to_id())))?;
             }
@@ -812,9 +838,13 @@ impl OptionalItemStackHash {
             let to_remove = other
                 .patch
                 .iter()
-                .filter(|(_, data)| data.is_none())
+                .filter(|(id, data)| is_network_synchronized(*id) && data.is_none())
                 .count();
-            let to_add = other.patch.len() - to_remove;
+            let to_add = other
+                .patch
+                .iter()
+                .filter(|(id, data)| is_network_synchronized(*id) && data.is_some())
+                .count();
             if to_add != hash.components.added.len() || to_remove != hash.components.removed.len() {
                 return false;
             }
@@ -822,6 +852,9 @@ impl OptionalItemStackHash {
             let mut removed_claimed = vec![false; hash.components.removed.len()];
 
             for (other_id, data) in &other.patch {
+                if !is_network_synchronized(*other_id) {
+                    continue;
+                }
                 let wire_id = VarInt::from(other_id.to_id());
                 if let Some(data) = data {
                     let checksum = data.get_hash();
@@ -1354,5 +1387,75 @@ mod tests {
             .unwrap()
             .to_stack();
         assert_eq!(stack.patch.len(), 1);
+    }
+
+    #[test]
+    fn hash_equals_ignores_non_network_synchronized_components() {
+        use pumpkin_data::data_component_impl::{ContainerLootImpl, MapDecorationsImpl};
+
+        let damage = DamageImpl { damage: 3 };
+        let stack = ItemStack::new_with_component(
+            1,
+            &Item::DIAMOND_SWORD,
+            vec![
+                (DataComponent::Damage, Some(damage.clone().to_dyn())),
+                (
+                    DataComponent::ContainerLoot,
+                    Some(
+                        ContainerLootImpl {
+                            loot_table: "minecraft:chests/simple_dungeon".to_string(),
+                            seed: 42,
+                        }
+                        .to_dyn(),
+                    ),
+                ),
+                (
+                    DataComponent::MapDecorations,
+                    Some(
+                        MapDecorationsImpl {
+                            decorations: std::collections::BTreeMap::new(),
+                        }
+                        .to_dyn(),
+                    ),
+                ),
+                (DataComponent::Recipes, None),
+            ],
+        );
+
+        let client_hash = OptionalItemStackHash(Some(ItemStackHash {
+            item_id: VarInt::from(Item::DIAMOND_SWORD.id),
+            count: VarInt(1),
+            components: ItemComponentHash {
+                added: vec![(VarInt::from(DataComponent::Damage.to_id()), damage.get_hash())],
+                removed: Vec::new(),
+            },
+        }));
+        assert!(client_hash.hash_equals(&stack));
+
+        let server_only_stack = ItemStack::new_with_component(
+            1,
+            &Item::FILLED_MAP,
+            vec![
+                (
+                    DataComponent::MapDecorations,
+                    Some(
+                        MapDecorationsImpl {
+                            decorations: std::collections::BTreeMap::new(),
+                        }
+                        .to_dyn(),
+                    ),
+                ),
+                (DataComponent::ContainerLoot, None),
+            ],
+        );
+        let empty_component_hash = OptionalItemStackHash(Some(ItemStackHash {
+            item_id: VarInt::from(Item::FILLED_MAP.id),
+            count: VarInt(1),
+            components: ItemComponentHash {
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+        }));
+        assert!(empty_component_hash.hash_equals(&server_only_stack));
     }
 }

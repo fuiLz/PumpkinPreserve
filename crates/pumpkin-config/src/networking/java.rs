@@ -60,14 +60,14 @@ impl Default for JavaConfig {
         let address = "0.0.0.0:25565"
             .parse()
             .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], 25565)));
-        let view_distance = NonZero::new(16).unwrap_or(NonZero::<u8>::MIN);
-        let simulation_distance = NonZero::new(16).unwrap_or(NonZero::<u8>::MIN);
+        let view_distance = NonZero::new(10).unwrap_or(NonZero::<u8>::MIN);
+        let simulation_distance = NonZero::new(10).unwrap_or(NonZero::<u8>::MIN);
         Self {
             enabled: true,
             address,
             encryption: true,
             online_mode: true,
-            max_players: 1000,
+            max_players: 20,
             view_distance,
             simulation_distance,
             keep_alive_time: 15,

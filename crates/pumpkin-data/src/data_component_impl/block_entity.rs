@@ -127,6 +127,34 @@ impl std::fmt::Debug for ContainerImpl {
         write!(f, "ContainerImpl")
     }
 }
+/// Shared thread-local nesting depth guard used by recursive item container NBT readers
+/// (`ContainerImpl` and `BundleContentsImpl`) to prevent stack overflow from maliciously
+/// nested shulker boxes / bundles.
+pub(crate) struct ContainerNestingGuard;
+
+thread_local! {
+    static CONTAINER_READ_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Drop for ContainerNestingGuard {
+    fn drop(&mut self) {
+        CONTAINER_READ_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn enter_container_nesting(component_name: &str) -> Option<ContainerNestingGuard> {
+    let current_depth = CONTAINER_READ_DEPTH.with(std::cell::Cell::get);
+    if current_depth >= ContainerImpl::MAX_NESTING_DEPTH {
+        tracing::warn!(
+            "{component_name} NBT nesting exceeded maximum depth ({})",
+            ContainerImpl::MAX_NESTING_DEPTH
+        );
+        return None;
+    }
+    CONTAINER_READ_DEPTH.with(|depth| depth.set(current_depth + 1));
+    Some(ContainerNestingGuard)
+}
+
 impl ContainerImpl {
     pub const MAX_SIZE: usize = 256;
     pub const MAX_NESTING_DEPTH: usize = 32;
@@ -145,26 +173,7 @@ impl ContainerImpl {
     }
 
     pub fn read_data(tag: &NbtTag) -> Option<Self> {
-        thread_local! {
-            static CONTAINER_READ_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        }
-        struct DepthGuard;
-        impl Drop for DepthGuard {
-            fn drop(&mut self) {
-                CONTAINER_READ_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-            }
-        }
-
-        let current_depth = CONTAINER_READ_DEPTH.with(std::cell::Cell::get);
-        if current_depth >= Self::MAX_NESTING_DEPTH {
-            tracing::warn!(
-                "ContainerImpl NBT nesting exceeded maximum depth ({})",
-                Self::MAX_NESTING_DEPTH
-            );
-            return None;
-        }
-        CONTAINER_READ_DEPTH.with(|depth| depth.set(current_depth + 1));
-        let _guard = DepthGuard;
+        let _guard = enter_container_nesting("ContainerImpl")?;
 
         let mut items = Vec::new();
         if let NbtTag::List(l) = tag {

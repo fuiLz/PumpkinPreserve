@@ -1212,22 +1212,34 @@ impl ChunkData {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::lighting::SkyLightHeightMigration::persist_locked(self, &mut custom_data);
         let preserved_tags = {
-            let mut tags = self
+            let structures_snapshot = {
+                let structures = self
+                    .structures
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if structures.is_empty() {
+                    None
+                } else {
+                    Some(structures.clone())
+                }
+            };
+            let tags_guard = self
                 .preserved_tags
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let structures = self
-                .structures
-                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !structures.is_empty() {
+            if let Some(structures) = structures_snapshot {
+                let mut tags = tags_guard.clone();
+                drop(tags_guard);
                 let mut structures_comp =
                     tags.get_compound("structures").cloned().unwrap_or_default();
                 structures.merge_into_nbt(&mut structures_comp);
                 tags.put_compound("structures", structures_comp);
+                tags
+            } else if tags_guard.is_empty() {
+                NbtCompound::new()
+            } else {
+                tags_guard.clone()
             }
-            tags
         };
 
         let ws = heightmap_lock
@@ -3136,6 +3148,7 @@ mod tests {
             references: 2,
             bounding_box: fortress_piece,
             pieces: Box::new([fortress_piece]),
+            raw_nbt: None,
         };
         {
             let mut structures = chunk.structures.lock().unwrap();

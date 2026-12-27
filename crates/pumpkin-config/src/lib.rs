@@ -22,6 +22,8 @@ pub mod fun;
 pub mod logging;
 /// Networking and protocol configuration options.
 pub mod networking;
+/// Embedded web management panel configuration options.
+pub mod panel;
 /// Vanilla parity and technical-Minecraft configuration options.
 pub mod parity;
 /// Plugin management configuration options.
@@ -42,6 +44,7 @@ pub use networking::java::JavaConfig;
 pub use networking::lan_broadcast::LANBroadcastConfig;
 pub use networking::management::ManagementServerConfig;
 pub use networking::packet_limiter::PacketLimiterConfig;
+pub use panel::PanelConfig;
 pub use parity::ParityConfig;
 pub use plugins::{PluginOverride, PluginsConfig};
 pub use pvp::PVPConfig;
@@ -225,6 +228,9 @@ pub struct AdvancedConfiguration {
     /// Vanilla parity and technical-Minecraft options.
     #[toml(default = Self::default().parity)]
     pub parity: ParityConfig,
+    /// Optional embedded local web management panel configuration.
+    #[toml(default = Self::default().panel)]
+    pub panel: PanelConfig,
 }
 
 /// Basic configuration for core server settings.
@@ -328,7 +334,7 @@ impl Default for BasicConfiguration {
             allow_chat_reports: false,
             white_list: false,
             enforce_whitelist: false,
-            accepts_transfers: true,
+            accepts_transfers: false,
             allow_flight: false,
             spawn_protection: 16,
             status_contact_details: String::new(),
@@ -844,18 +850,18 @@ default_level_name = "my-precious-world"
 "#;
 
     #[test]
-    fn accepts_transfers_defaults_to_true() {
+    fn accepts_transfers_defaults_to_false() {
         let config: BasicConfiguration = BasicConfiguration::default();
-        assert!(config.accepts_transfers);
+        assert!(!config.accepts_transfers);
     }
 
     #[test]
     fn accepts_transfers_reads_vanilla_aliases() {
-        let config: BasicConfiguration = from_str("accepts-transfers = false").unwrap();
-        assert!(!config.accepts_transfers);
+        let config: BasicConfiguration = from_str("accepts-transfers = true").unwrap();
+        assert!(config.accepts_transfers);
 
-        let config: BasicConfiguration = from_str("accepts_transfers = false").unwrap();
-        assert!(!config.accepts_transfers);
+        let config: BasicConfiguration = from_str("accepts_transfers = true").unwrap();
+        assert!(config.accepts_transfers);
     }
 
     #[test]

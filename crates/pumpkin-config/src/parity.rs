@@ -21,9 +21,9 @@ pub struct ParityConfig {
     /// Whether random ticks and non-moving block entities execute serially in strict
     /// vanilla order instead of in parallel via Rayon.
     ///
-    /// Defaults to `false` to preserve high-throughput parallel ticking while remaining
-    /// data-race free. Enable (`true`) when exact vanilla tick ordering across random
-    /// ticks (e.g. crop observers) and non-moving block entities is required.
+    /// Defaults to `true` to match vanilla technical-Minecraft behavior out of the box.
+    /// Set to `false` on large servers if you prefer multi-threaded throughput over strict
+    /// vanilla tick ordering.
     #[toml(default = Self::default().strict_serial_tick_order)]
     pub strict_serial_tick_order: bool,
 }
@@ -32,7 +32,7 @@ impl Default for ParityConfig {
     fn default() -> Self {
         Self {
             redstone_fire_wire_events: true,
-            strict_serial_tick_order: false,
+            strict_serial_tick_order: true,
         }
     }
 }

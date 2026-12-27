@@ -56,11 +56,64 @@ jobs:
           compression-level: 9
           path: dist/pumpkin-X64-Windows.exe
 
+  build_linux:
+    name: Build Linux Release (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: pumpkin-X64-Linux
+            os: ubuntu-latest
+            rustflags: "-Dwarnings"
+            lto: thin
+          - artifact: pumpkin-X64-v3-Linux
+            os: ubuntu-latest
+            rustflags: "-Dwarnings -C target-cpu=x86-64-v3"
+            lto: thin
+          - artifact: pumpkin-ARM64-Linux
+            os: ubuntu-24.04-arm
+            rustflags: "-Dwarnings"
+            lto: thin
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Update Rust toolchain
+        shell: bash
+        run: rustup update stable && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.artifact }}
+
+      - name: Build Release
+        shell: bash
+        run: cargo build --verbose --release --bin pumpkin
+
+      - name: Prepare artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/pumpkin" "dist/${{ matrix.artifact }}"
+          chmod +x "dist/${{ matrix.artifact }}"
+
+      - name: Upload Linux executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          compression-level: 9
+          path: dist/${{ matrix.artifact }}
+
   publish_release:
     name: Publish GitHub Release
     permissions:
       contents: write
-    needs: [build_windows]
+    needs: [build_windows, build_linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

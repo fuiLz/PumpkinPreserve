@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
@@ -31,52 +31,39 @@ pub const MAX_RECENT_TOGGLES: usize = 8;
 pub const RESTART_DELAY: u8 = 160;
 pub const TOGGLE_DELAY: u8 = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct TorchKey {
-    world_id: usize,
-    pos: BlockPos,
-}
-
-static RECENT_TOGGLES: Mutex<Option<FxHashMap<TorchKey, Vec<u64>>>> = Mutex::new(None);
-
 fn is_toggled_too_frequently(world: &World, pos: BlockPos, add: bool) -> bool {
-    let world_id = std::ptr::from_ref(world) as usize;
     let game_time = world.get_world_age() as u64;
-    is_toggled_too_frequently_raw(world_id, game_time, pos, add)
+    let mut map = world
+        .redstone_torch_toggles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    is_toggled_too_frequently_in_map(&mut map, game_time, pos, add)
 }
 
-fn is_toggled_too_frequently_raw(
-    world_id: usize,
+fn is_toggled_too_frequently_in_map(
+    map: &mut FxHashMap<BlockPos, Vec<u64>>,
     game_time: u64,
     pos: BlockPos,
     add: bool,
 ) -> bool {
-    let key = TorchKey { world_id, pos };
-    let mut guard = RECENT_TOGGLES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let map = guard.get_or_insert_with(FxHashMap::default);
-    let toggles = map.entry(key).or_default();
+    let toggles = map.entry(pos).or_default();
     toggles.retain(|&time| game_time.saturating_sub(time) <= RECENT_TOGGLE_TIMER);
     if add {
         toggles.push(game_time);
     }
-    toggles.len() >= MAX_RECENT_TOGGLES
-}
-
-fn clear_recent_toggles_raw(world_id: usize, pos: BlockPos) {
-    let key = TorchKey { world_id, pos };
-    let mut guard = RECENT_TOGGLES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(map) = guard.as_mut() {
-        map.remove(&key);
+    let burned_out = toggles.len() >= MAX_RECENT_TOGGLES;
+    if toggles.is_empty() {
+        map.remove(&pos);
     }
+    burned_out
 }
 
 fn clear_recent_toggles(world: &World, pos: BlockPos) {
-    let world_id = std::ptr::from_ref(world) as usize;
-    clear_recent_toggles_raw(world_id, pos);
+    world
+        .redstone_torch_toggles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&pos);
 }
 
 type RWallTorchProps = pumpkin_data::block_properties::FurnaceLikeProperties;
@@ -368,32 +355,30 @@ mod tests {
 
     #[test]
     fn torch_burnout_requires_eight_toggles_in_sixty_ticks() {
-        let world_id = 99999;
+        let mut map = FxHashMap::default();
         let pos = BlockPos::new(10, 64, 10);
-        clear_recent_toggles_raw(world_id, pos);
 
         for tick in 1..=7 {
             assert!(
-                !is_toggled_too_frequently_raw(world_id, tick, pos, true),
+                !is_toggled_too_frequently_in_map(&mut map, tick, pos, true),
                 "toggle {tick} should not cause burnout"
             );
         }
 
         assert!(
-            is_toggled_too_frequently_raw(world_id, 8, pos, true),
+            is_toggled_too_frequently_in_map(&mut map, 8, pos, true),
             "8th toggle within 60 ticks must cause burnout"
         );
 
         assert!(
-            is_toggled_too_frequently_raw(world_id, 10, pos, false),
+            is_toggled_too_frequently_in_map(&mut map, 10, pos, false),
             "must remain burned out while toggles are recent"
         );
 
         assert!(
-            !is_toggled_too_frequently_raw(world_id, 80, pos, false),
+            !is_toggled_too_frequently_in_map(&mut map, 80, pos, false),
             "toggles older than 60 ticks must expire"
         );
-
-        clear_recent_toggles_raw(world_id, pos);
+        assert!(map.is_empty(), "expired entries must be pruned");
     }
 }

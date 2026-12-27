@@ -36,11 +36,65 @@ pub enum DamageResult {
     Broken,
 }
 
+/// Unrecognized or unparseable NBT item components preserved across save/load round-trips.
+///
+/// Stored behind `Option<Box<...>>` on [`ItemStack`] so normal items incur zero extra heap
+/// allocation. Never serialized over the network.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UnknownItemComponents {
+    pub added: Vec<(String, NbtTag)>,
+    pub removed: Vec<String>,
+}
+
+impl UnknownItemComponents {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+
+    #[must_use]
+    pub fn equal_unordered(&self, other: &Self) -> bool {
+        if self.added.len() != other.added.len() || self.removed.len() != other.removed.len() {
+            return false;
+        }
+        let mut added_claimed = vec![false; other.added.len()];
+        for entry in &self.added {
+            let mut matched = false;
+            for (other_entry, claimed) in other.added.iter().zip(added_claimed.iter_mut()) {
+                if !*claimed && entry == other_entry {
+                    *claimed = true;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return false;
+            }
+        }
+        let mut removed_claimed = vec![false; other.removed.len()];
+        for name in &self.removed {
+            let mut matched = false;
+            for (other_name, claimed) in other.removed.iter().zip(removed_claimed.iter_mut()) {
+                if !*claimed && name == other_name {
+                    *claimed = true;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct ItemStack {
     pub item_count: u8,
     pub item: &'static Item,
     pub patch: Vec<(DataComponent, Option<Box<dyn DataComponentImpl>>)>,
+    pub unknown_components: Option<Box<UnknownItemComponents>>,
 
     // unique ID for Bedrock network; don't serialize
     // Should always be a positive value for non-empty stacks
@@ -108,6 +162,7 @@ impl ItemStack {
             item_count,
             item,
             patch: Vec::new(),
+            unknown_components: None,
 
             uid: ITEM_STACK_ID_GEN.next_id(),
         }
@@ -123,6 +178,7 @@ impl ItemStack {
             item_count,
             item,
             patch: component,
+            unknown_components: None,
 
             uid: ITEM_STACK_ID_GEN.next_id(),
         }
@@ -137,6 +193,7 @@ impl ItemStack {
             item_count,
             item,
             patch: Vec::new(),
+            unknown_components: None,
 
             uid: match NonZero::new(1) {
                 Some(v) => v,
@@ -192,6 +249,7 @@ impl ItemStack {
             item_count: count,
             item: target_item,
             patch: self.patch.clone(),
+            unknown_components: self.unknown_components.clone(),
             uid: ITEM_STACK_ID_GEN.next_id(),
         }
     }
@@ -320,6 +378,7 @@ impl ItemStack {
         item_count: 0,
         item: &Item::AIR,
         patch: Vec::new(),
+        unknown_components: None,
 
         uid: NonZero::<i32>::MIN, // white lie - Bedrock `uid` is never sent if the stack is empty
     };
@@ -893,6 +952,15 @@ impl ItemStack {
             }
         }
 
+        let unknown_equal = match (&self.unknown_components, &other.unknown_components) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.equal_unordered(b),
+            (Some(a), None) | (None, Some(a)) => a.is_empty(),
+        };
+        if !unknown_equal {
+            return false;
+        }
+
         true
     }
 
@@ -959,6 +1027,38 @@ impl ItemStack {
         false
     }
 
+    fn write_components_nbt(&self) -> NbtCompound {
+        let mut tag = NbtCompound::new();
+        for (id, data) in &self.patch {
+            if !id.is_persistent() {
+                continue;
+            }
+            if let Some(data) = data {
+                tag.put(id.to_name(), data.write_data());
+            } else {
+                let name = '!'.to_string() + id.to_name();
+                tag.put(name.as_str(), NbtCompound::new());
+            }
+        }
+        if let Some(unknown) = &self.unknown_components {
+            for (name, data) in &unknown.added {
+                let removed_key = format!("!{name}");
+                if tag.has(name.as_str()) || tag.has(removed_key.as_str()) {
+                    continue;
+                }
+                tag.put(name.as_str(), data.clone());
+            }
+            for name in &unknown.removed {
+                let key = format!("!{name}");
+                if tag.has(name.as_str()) || tag.has(key.as_str()) {
+                    continue;
+                }
+                tag.put(key.as_str(), NbtCompound::new());
+            }
+        }
+        tag
+    }
+
     /// Vanilla `ItemStack.CODEC`. `None` for an empty stack or a count outside `1..=99`.
     #[must_use]
     pub fn to_nbt(&self) -> Option<NbtCompound> {
@@ -977,20 +1077,7 @@ impl ItemStack {
         let mut compound = NbtCompound::new();
         compound.put_string("id", format!("minecraft:{}", self.item.registry_key));
         compound.put_int("count", i32::from(self.item_count));
-
-        let mut tag = NbtCompound::new();
-        for (id, data) in &self.patch {
-            if !id.is_persistent() {
-                continue;
-            }
-            if let Some(data) = data {
-                tag.put(id.to_name(), data.write_data());
-            } else {
-                let name = '!'.to_string() + id.to_name();
-                tag.put(name.as_str(), NbtCompound::new());
-            }
-        }
-        compound.put_compound("components", tag);
+        compound.put_compound("components", self.write_components_nbt());
         Some(compound)
     }
 
@@ -1019,9 +1106,14 @@ impl ItemStack {
                 if let Some(name) = name.strip_prefix("!") {
                     let Some(id) = DataComponent::try_from_name(name) else {
                         tracing::warn!(
-                            "Skipping unknown removed data component '!{name}' on item '{}'",
+                            "Preserving unknown removed data component '!{name}' on item '{}'",
                             item.registry_key
                         );
+                        item_stack
+                            .unknown_components
+                            .get_or_insert_with(|| Box::new(UnknownItemComponents::default()))
+                            .removed
+                            .push(name.to_string());
                         continue;
                     };
                     if id.is_persistent() {
@@ -1030,9 +1122,14 @@ impl ItemStack {
                 } else {
                     let Some(id) = DataComponent::try_from_name(name) else {
                         tracing::warn!(
-                            "Skipping unknown data component '{name}' on item '{}'",
+                            "Preserving unknown data component '{name}' on item '{}'",
                             item.registry_key
                         );
+                        item_stack
+                            .unknown_components
+                            .get_or_insert_with(|| Box::new(UnknownItemComponents::default()))
+                            .added
+                            .push((name.to_string(), data.clone()));
                         continue;
                     };
                     if id.is_persistent() {
@@ -1040,9 +1137,14 @@ impl ItemStack {
                             item_stack.patch.push((id, Some(component)));
                         } else {
                             tracing::warn!(
-                                "Skipping unreadable data component '{name}' on item '{}'",
+                                "Preserving unreadable data component '{name}' on item '{}'",
                                 item.registry_key
                             );
+                            item_stack
+                                .unknown_components
+                                .get_or_insert_with(|| Box::new(UnknownItemComponents::default()))
+                                .added
+                                .push((name.to_string(), data.clone()));
                         }
                     }
                 }
@@ -1061,18 +1163,7 @@ impl ItemStack {
             compound.put_int("count", i32::from(self.item_count));
         }
 
-        let mut tag = NbtCompound::new();
-        for (id, data) in &self.patch {
-            if !id.is_persistent() {
-                continue;
-            }
-            if let Some(data) = data {
-                tag.put(id.to_name(), data.write_data());
-            } else {
-                let name = '!'.to_string() + id.to_name();
-                tag.put(name.as_str(), NbtCompound::new());
-            }
-        }
+        let tag = self.write_components_nbt();
         if !tag.child_tags.is_empty() {
             compound.put_compound("components", tag);
         }
@@ -2031,5 +2122,111 @@ mod tests {
             DamageResult::Untouched
         );
         assert_eq!(trident.get_damage(), 249);
+    }
+
+    #[test]
+    fn unknown_components_do_not_overwrite_modified_or_removed_known_components() {
+        // Load an item with an unreadable known component (`minecraft:damage` as a String).
+        let mut root = NbtCompound::new();
+        root.put_string("id", "minecraft:diamond_sword".to_string());
+        root.put_int("count", 1);
+        let mut components = NbtCompound::new();
+        components.put_string("minecraft:damage", "corrupted".to_string());
+        components.put_string("mod:custom_tag", "kept".to_string());
+        root.put_compound("components", components);
+
+        let mut modified = ItemStack::read_item_stack(&root).expect("loads with unknown component");
+        modified.set_data_component(DamageImpl { damage: 15 });
+
+        let saved_nbt = modified.to_nbt().expect("saves modified stack");
+        let saved_components = saved_nbt
+            .get_compound("components")
+            .expect("components compound missing");
+        assert_eq!(
+            saved_components.get("minecraft:damage"),
+            Some(&NbtTag::Int(15))
+        );
+        assert_eq!(
+            saved_components.get("mod:custom_tag"),
+            Some(&NbtTag::String("kept".to_string()))
+        );
+
+        let template_tag = modified.write_item_stack_template();
+        let template_components = template_tag
+            .extract_compound()
+            .expect("expected compound template")
+            .get_compound("components")
+            .expect("template components missing");
+        assert_eq!(
+            template_components.get("minecraft:damage"),
+            Some(&NbtTag::Int(15))
+        );
+        assert_eq!(
+            template_components.get("mod:custom_tag"),
+            Some(&NbtTag::String("kept".to_string()))
+        );
+
+        // Removing the known component must also suppress the stale unreadable entry.
+        let mut removed = ItemStack::read_item_stack(&root).expect("loads with unknown component");
+        removed.remove_data_component(DataComponent::Damage);
+
+        let removed_nbt = removed.to_nbt().expect("saves removed stack");
+        let removed_components = removed_nbt
+            .get_compound("components")
+            .expect("components compound missing");
+        assert!(removed_components.has("!minecraft:damage"));
+        assert!(!removed_components.has("minecraft:damage"));
+        assert_eq!(
+            removed_components.get("mod:custom_tag"),
+            Some(&NbtTag::String("kept".to_string()))
+        );
+
+        let removed_template_tag = removed.write_item_stack_template();
+        let removed_template_components = removed_template_tag
+            .extract_compound()
+            .expect("expected compound template")
+            .get_compound("components")
+            .expect("template components missing");
+        assert!(removed_template_components.has("!minecraft:damage"));
+        assert!(!removed_template_components.has("minecraft:damage"));
+    }
+
+    #[test]
+    fn are_items_and_components_equal_compares_unknown_components_order_independently() {
+        let mut first = ItemStack::new(1, &Item::STONE);
+        first.unknown_components = Some(Box::new(UnknownItemComponents {
+            added: vec![
+                ("mod:alpha".to_string(), NbtTag::Int(1)),
+                ("mod:beta".to_string(), NbtTag::String("two".to_string())),
+            ],
+            removed: vec!["mod:gone_a".to_string(), "mod:gone_b".to_string()],
+        }));
+
+        let mut second = ItemStack::new(1, &Item::STONE);
+        second.unknown_components = Some(Box::new(UnknownItemComponents {
+            added: vec![
+                ("mod:beta".to_string(), NbtTag::String("two".to_string())),
+                ("mod:alpha".to_string(), NbtTag::Int(1)),
+            ],
+            removed: vec!["mod:gone_b".to_string(), "mod:gone_a".to_string()],
+        }));
+
+        assert!(first.are_items_and_components_equal(&second));
+        assert!(second.are_items_and_components_equal(&first));
+
+        let mut different = second.clone();
+        different
+            .unknown_components
+            .as_mut()
+            .expect("unknown_components present")
+            .added[0]
+            .1 = NbtTag::String("three".to_string());
+        assert!(!first.are_items_and_components_equal(&different));
+
+        let plain = ItemStack::new(1, &Item::STONE);
+        let mut empty_unknown = ItemStack::new(1, &Item::STONE);
+        empty_unknown.unknown_components = Some(Box::new(UnknownItemComponents::default()));
+        assert!(plain.are_items_and_components_equal(&empty_unknown));
+        assert!(empty_unknown.are_items_and_components_equal(&plain));
     }
 }

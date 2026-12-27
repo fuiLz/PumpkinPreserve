@@ -39,6 +39,9 @@ pub struct HopperBlockEntity {
     pub comparator_dirty: AtomicBool,
     pub cooldown_time: AtomicI32,
     pub ticked_game_time: AtomicI64,
+    /// Guards `try_move_items_with` so concurrent entity-island collisions and hopper ticks
+    /// cannot race past the 8-tick transfer cooldown.
+    moving: AtomicBool,
     pub metadata: super::ContainerMetadata,
     pub loot: super::ContainerLoot,
 }
@@ -93,6 +96,7 @@ impl BlockEntity for HopperBlockEntity {
                     .unwrap_or(Self::NO_COOLDOWN_TIME),
             ),
             ticked_game_time: AtomicI64::new(0),
+            moving: AtomicBool::new(false),
             metadata: super::ContainerMetadata::from_nbt(nbt),
             loot,
         };
@@ -256,6 +260,7 @@ impl HopperBlockEntity {
             comparator_dirty: AtomicBool::new(false),
             cooldown_time: AtomicI32::new(Self::NO_COOLDOWN_TIME),
             ticked_game_time: AtomicI64::new(0),
+            moving: AtomicBool::new(false),
             metadata: super::ContainerMetadata::default(),
             loot: super::ContainerLoot::default(),
         }
@@ -329,11 +334,14 @@ impl HopperBlockEntity {
             .into_iter()
             .filter(|entity| entity.get_entity().is_alive() && entity.has_container_inventory())
             .collect();
-        if candidates.is_empty() {
-            return None;
+        match candidates.len() {
+            0 => None,
+            1 => candidates[0].get_container_inventory(),
+            len => {
+                let index = rand::rng().random_range(0..len);
+                candidates[index].get_container_inventory()
+            }
         }
-        let index = rand::rng().random_range(0..candidates.len());
-        candidates[index].get_container_inventory()
     }
 
     /// Vanilla `getSlots`: a `WorldlyContainer` names the slots of a face, any other container
@@ -440,19 +448,42 @@ impl HopperBlockEntity {
         world: &Arc<World>,
         suck: impl FnOnce() -> bool,
     ) {
-        // Emptiness before the cooldown check, so a just inserted item isn't ejected this tick.
+        struct MoveGuard<'a>(&'a AtomicBool);
+        impl Drop for MoveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        if !state.enabled || self.cooldown_time.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        if self
+            .moving
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = MoveGuard(&self.moving);
+
+        // Re-check cooldown after acquiring the move guard so concurrent item collisions
+        // cannot bypass the 8-tick transfer cooldown.
+        if self.cooldown_time.load(Ordering::Acquire) > 0 {
+            return;
+        }
+
+        // Emptiness before the move, so a just-inserted item isn't ejected this tick.
         let has_items = !self.is_empty();
-        if self.cooldown_time.load(Ordering::Relaxed) <= 0 && state.enabled {
-            let mut success = has_items && self.eject_items(world, state.facing);
-            if !self.inventory_full() {
-                success |= suck();
-            }
-            if success {
-                // Vanilla `setCooldown(8)`: overrides a cooldown an insert set during this move.
-                self.cooldown_time
-                    .store(Self::MOVE_ITEM_SPEED, Ordering::Relaxed);
-                self.mark_dirty();
-            }
+        let mut success = has_items && self.eject_items(world, state.facing);
+        if !self.inventory_full() {
+            success |= suck();
+        }
+        if success {
+            // Vanilla `setCooldown(8)`: overrides a cooldown an insert set during this move.
+            self.cooldown_time
+                .store(Self::MOVE_ITEM_SPEED, Ordering::Release);
+            self.mark_dirty();
         }
     }
 
@@ -467,6 +498,11 @@ impl HopperBlockEntity {
         let Some(item_entity) = entity.get_item_entity() else {
             return;
         };
+        // Check SUCK_AABB before locking the item stack.
+        let item_bb = entity.get_entity().bounding_box.load();
+        if !item_bb.intersects(&SUCK_AABB.at_pos(self.position)) {
+            return;
+        }
         let (is_empty, item_id) = {
             let stack = item_entity
                 .get_item_stack()
@@ -475,10 +511,6 @@ impl HopperBlockEntity {
             (stack.is_empty(), stack.item.registry_key)
         };
         if is_empty {
-            return;
-        }
-        let item_bb = entity.get_entity().bounding_box.load();
-        if !item_bb.intersects(&SUCK_AABB.at_pos(self.position)) {
             return;
         }
         let state = HopperLikeProperties::from_state_id(state_id);

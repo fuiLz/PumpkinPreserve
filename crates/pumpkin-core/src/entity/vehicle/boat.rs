@@ -276,6 +276,9 @@ impl BoatEntity {
                     }
                     let pos = BlockPos::new(x, y, z);
                     let (block, state) = world.get_block_and_state(&pos);
+                    if state.is_air() || block == &Block::LILY_PAD {
+                        continue;
+                    }
                     let supports = |shape: BoundingBox| shape.at_pos(pos).intersects(&area);
                     let supported = if block == &Block::MOVING_PISTON {
                         world
@@ -283,8 +286,7 @@ impl BoatEntity {
                             .into_iter()
                             .any(supports)
                     } else {
-                        block != &Block::LILY_PAD
-                            && state.get_block_collision_shapes_at(&pos).any(supports)
+                        state.get_block_collision_shapes_at(&pos).any(supports)
                     };
                     if supported {
                         friction += block.slipperiness;
@@ -426,14 +428,13 @@ impl BoatEntity {
     }
 
     fn set_bubble_time(&self, time: i32) {
-        self.bubble_time.store(time, Ordering::Relaxed);
-        self.vehicle.entity.send_meta_data(
-            &[Metadata::new(
+        let prev = self.bubble_time.swap(time, Ordering::Relaxed);
+        if prev != time {
+            self.vehicle.entity.set_synced_data(
                 pumpkin_data::tracked_data::boat::DATA_ID_BUBBLE_TIME,
                 VarInt(time),
-            )],
-            None,
-        );
+            );
+        }
     }
 
     fn tick_bubble_column(&self) {
@@ -683,6 +684,9 @@ impl EntityBase for BoatEntity {
 
         if caller.is_client_authoritative() {
             self.delta_rotation.store(0.0);
+            if !entity.velocity_dirty.load(Ordering::Relaxed) {
+                entity.velocity.store(Vector3::new(0.0, 0.0, 0.0));
+            }
         } else {
             self.float_boat();
             self.control_boat();
@@ -785,11 +789,24 @@ impl EntityBase for BoatEntity {
             return false;
         };
 
-        // TODO: vanilla `Entity.startRiding` also sets the rider's pose to standing and emits
-        // `ENTITY_MOUNT`, like the minecart `start_riding`; a picked-up mob drops its leash.
-        self.vehicle
+        let passenger_dyn: Arc<dyn EntityBase> = passenger;
+        let rider = passenger_dyn.get_entity();
+        if !self
+            .vehicle
             .entity
-            .add_passenger(vehicle, passenger as Arc<dyn EntityBase>);
+            .add_passenger(vehicle, passenger_dyn.clone())
+        {
+            return false;
+        }
+        rider.set_pose(pumpkin_data::entity::EntityPose::Standing);
+        world.emit_game_event_with_context(
+            pumpkin_data::game_event::GameEvent::EntityMount.name(),
+            self.vehicle.entity.pos.load(),
+            &crate::world::game_event::GameEventContext::new(Some(passenger_dyn.as_ref()), None),
+        );
+        if passenger_dyn.get_mob().is_some() {
+            rider.drop_leash();
+        }
 
         true
     }

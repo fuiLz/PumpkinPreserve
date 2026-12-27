@@ -837,10 +837,14 @@ impl Raid {
             }
 
             while self.should_spawn_group() {
-                let spawn_pos = self
+                let Some(spawn_pos) = self
                     .wave_spawn_pos
                     .or_else(|| self.find_random_spawn_pos(world, 20))
-                    .unwrap_or(self.center);
+                else {
+                    // Do not fall back to `self.center` (which bypasses loaded/heightmap/collision checks).
+                    // Retry on the next tick once a valid spawn position is found.
+                    break;
+                };
 
                 self.started = true;
                 self.spawn_group(world, spawn_pos);

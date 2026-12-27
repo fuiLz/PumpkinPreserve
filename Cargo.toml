@@ -15,6 +15,7 @@ members = [
     "crates/pumpkin-inventory",
     "crates/pumpkin-macros",
     "crates/pumpkin-nbt",
+    "crates/pumpkin-panel",
     "crates/pumpkin-native-wit",
     "crates/pumpkin-native-wit-macro",
     "crates/pumpkin-plugin-api",
@@ -254,6 +255,7 @@ pumpkin-gametest = { path = "crates/pumpkin-gametest", default-features = false 
 pumpkin-inventory = { path = "crates/pumpkin-inventory", default-features = false }
 pumpkin-macros = { path = "crates/pumpkin-macros", default-features = false }
 pumpkin-nbt = { path = "crates/pumpkin-nbt", default-features = false }
+pumpkin-panel = { path = "crates/pumpkin-panel", default-features = false }
 pumpkin-native-wit = { path = "crates/pumpkin-native-wit", default-features = false }
 pumpkin-native-wit-macro = { path = "crates/pumpkin-native-wit-macro", default-features = false }
 pumpkin-api-compiler = { path = "tools/pumpkin-api-compiler" }
@@ -326,7 +328,7 @@ notify = { version = "9.0.0", default-features = false, features = [
     "macos_fsevent",
 ] }
 
-sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
 xxhash-rust = { version = "0.8", default-features = false, features = [
     "xxh64",
 ] }

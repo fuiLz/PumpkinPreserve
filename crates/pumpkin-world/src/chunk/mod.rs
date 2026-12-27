@@ -89,14 +89,29 @@ pub struct ChunkStructureBounds {
 }
 
 /// Persisted structure start bounding boxes stored in chunk NBT (`structures.starts`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct PersistedStructureStart {
     pub chunk_x: i32,
     pub chunk_z: i32,
     pub references: i32,
     pub bounding_box: pumpkin_util::math::block_box::BlockBox,
     pub pieces: Box<[pumpkin_util::math::block_box::BlockBox]>,
+    /// Original unmodeled vanilla NBT compound for this structure start (preserving
+    /// fields like `GD`, `O`, `Template`, and piece-specific `Children[*]` keys on re-save).
+    pub raw_nbt: Option<NbtCompound>,
 }
+
+impl PartialEq for PersistedStructureStart {
+    fn eq(&self, other: &Self) -> bool {
+        self.chunk_x == other.chunk_x
+            && self.chunk_z == other.chunk_z
+            && self.references == other.references
+            && self.bounding_box == other.bounding_box
+            && self.pieces == other.pieces
+    }
+}
+
+impl Eq for PersistedStructureStart {}
 
 /// Persisted structure starts and chunk references for a chunk (`structures` root compound).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -152,8 +167,10 @@ impl ChunkStructures {
         let mut starts_comp = NbtCompound::new();
         for (key, start) in &self.starts {
             let id = format!("minecraft:{}", key.to_name());
-            let mut entry = NbtCompound::new();
-            entry.put_string("id", id.clone());
+            let mut entry = start.raw_nbt.clone().unwrap_or_default();
+            if entry.get_string("id").is_none() {
+                entry.put_string("id", id.clone());
+            }
             entry.put_int("ChunkX", start.chunk_x);
             entry.put_int("ChunkZ", start.chunk_z);
             entry.put_int("references", start.references);
@@ -161,16 +178,21 @@ impl ChunkStructures {
                 "BB",
                 NbtTag::IntArray(Self::block_box_to_int_array(start.bounding_box)),
             );
-            let children: Vec<NbtTag> = start
-                .pieces
-                .iter()
-                .map(|bb| {
-                    let mut child = NbtCompound::new();
-                    child.put("BB", NbtTag::IntArray(Self::block_box_to_int_array(*bb)));
-                    NbtTag::Compound(child)
-                })
-                .collect();
-            entry.put_list("Children", children);
+            let preserve_children = entry
+                .get_list("Children")
+                .is_some_and(|children| !children.is_empty());
+            if !preserve_children {
+                let children: Vec<NbtTag> = start
+                    .pieces
+                    .iter()
+                    .map(|bb| {
+                        let mut child = NbtCompound::new();
+                        child.put("BB", NbtTag::IntArray(Self::block_box_to_int_array(*bb)));
+                        NbtTag::Compound(child)
+                    })
+                    .collect();
+                entry.put_list("Children", children);
+            }
             starts_comp.put_compound(&id, entry);
         }
         root.put_compound("starts", starts_comp);
@@ -199,7 +221,24 @@ impl ChunkStructures {
         let mut starts = existing.get_compound("starts").cloned().unwrap_or_default();
         if let Some(gen_starts) = generated.get_compound("starts") {
             for (k, v) in &gen_starts.child_tags {
-                starts.put(k, v.clone());
+                if let (Some(NbtTag::Compound(existing_entry)), NbtTag::Compound(gen_entry)) =
+                    (starts.child_tags.get_mut(k), v)
+                {
+                    // Update modeled scalar/BB fields without wiping unmodeled vanilla
+                    // fields (`GD`, `O`, `Template`, detailed `Children[*]`, etc.).
+                    for field in ["id", "ChunkX", "ChunkZ", "references", "BB"] {
+                        if let Some(val) = gen_entry.get(field) {
+                            existing_entry.put(field, val.clone());
+                        }
+                    }
+                    if existing_entry.get_list("Children").is_none()
+                        && let Some(gen_children) = gen_entry.get("Children")
+                    {
+                        existing_entry.put("Children", gen_children.clone());
+                    }
+                } else {
+                    starts.put(k, v.clone());
+                }
             }
         }
         existing.put("starts", NbtTag::Compound(starts));
@@ -270,6 +309,7 @@ impl ChunkStructures {
                             references,
                             bounding_box,
                             pieces: pieces.into_boxed_slice(),
+                            raw_nbt: Some(entry.clone()),
                         },
                     );
                 }

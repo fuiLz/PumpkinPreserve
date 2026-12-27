@@ -88,23 +88,63 @@ pub struct ReadlineLogWrapper {
     readline: std::sync::Mutex<Option<Editor<PumpkinCommandCompleter, FileHistory>>>,
 }
 
+/// Optional callback invoked for each formatted console log line when the embedded
+/// management panel is enabled. `None` when the panel is disabled (zero overhead).
+pub type LogTap = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct ConsoleWriter {
     printer: Option<Box<dyn rustyline::ExternalPrinter + Send>>,
     buffer: Vec<u8>,
+    log_tap: Option<LogTap>,
+    tap_buffer: Vec<u8>,
 }
 
 impl ConsoleWriter {
     #[must_use]
     pub fn new(printer: Option<Box<dyn rustyline::ExternalPrinter + Send>>) -> Self {
+        Self::new_with_tap(printer, None)
+    }
+
+    #[must_use]
+    pub fn new_with_tap(
+        printer: Option<Box<dyn rustyline::ExternalPrinter + Send>>,
+        log_tap: Option<LogTap>,
+    ) -> Self {
         Self {
             printer,
             buffer: Vec::new(),
+            log_tap,
+            tap_buffer: Vec::new(),
+        }
+    }
+
+    fn emit_tap_bytes(&mut self, buf: &[u8]) {
+        let Some(ref tap) = self.log_tap else {
+            return;
+        };
+        self.tap_buffer.extend_from_slice(buf);
+        while let Some(pos) = self.tap_buffer.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.tap_buffer.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            tap(line.trim_end_matches(['\r', '\n']));
+        }
+    }
+
+    fn flush_tap(&mut self) {
+        let Some(ref tap) = self.log_tap else {
+            return;
+        };
+        if !self.tap_buffer.is_empty() {
+            let remaining = std::mem::take(&mut self.tap_buffer);
+            let line = String::from_utf8_lossy(&remaining);
+            tap(line.trim_end_matches(['\r', '\n']));
         }
     }
 }
 
 impl Write for ConsoleWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.emit_tap_bytes(buf);
         if let Some(ref mut printer) = self.printer {
             self.buffer.extend_from_slice(buf);
             while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
@@ -123,6 +163,7 @@ impl Write for ConsoleWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.flush_tap();
         if let Some(ref mut printer) = self.printer {
             if !self.buffer.is_empty() {
                 let buffer = std::mem::take(&mut self.buffer);

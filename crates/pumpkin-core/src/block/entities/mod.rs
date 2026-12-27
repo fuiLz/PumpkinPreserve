@@ -212,6 +212,7 @@ pub trait BlockEntity: Any + Send + Sync {
     fn on_nbt_loaded(&self, _world: &Arc<World>, _previous: Option<&dyn BlockEntity>) {}
 
     fn on_block_replaced(self: Arc<Self>, world: &Arc<World>, position: &BlockPos) {
+        crate::block::blocks::chests::unpack_loot_table_ref(world, self.as_ref(), None);
         if let Some(inventory) = self.get_inventory() {
             world.scatter_inventory(position, &inventory);
         }
@@ -473,10 +474,24 @@ impl ContainerMetadata {
 
 /// Vanilla `RandomizableContainer` loot table state shared by non-chest container block entities
 /// (barrel, shulker box, dispenser, dropper, hopper, crafter).
-#[derive(Default)]
 pub struct ContainerLoot {
-    pub loot_table: std::sync::Mutex<Option<String>>,
+    loot_table: std::sync::Mutex<Option<String>>,
     pub loot_table_seed: i64,
+    /// Lock-free fast-path flag: `false` when no pending loot table is set.
+    has_loot: std::sync::atomic::AtomicBool,
+    /// Serializes concurrent unpacks so a second caller waits for items to be populated.
+    unpack_lock: std::sync::Mutex<()>,
+}
+
+impl Default for ContainerLoot {
+    fn default() -> Self {
+        Self {
+            loot_table: std::sync::Mutex::new(None),
+            loot_table_seed: 0,
+            has_loot: std::sync::atomic::AtomicBool::new(false),
+            unpack_lock: std::sync::Mutex::new(()),
+        }
+    }
 }
 
 impl ContainerLoot {
@@ -484,15 +499,21 @@ impl ContainerLoot {
     pub fn from_nbt(nbt: &NbtCompound) -> Self {
         let loot_table = nbt.get_string("LootTable").map(ToString::to_string);
         let loot_table_seed = nbt.get_numeric_long("LootTableSeed").unwrap_or(0);
+        let has_loot = loot_table.is_some();
         Self {
             loot_table: std::sync::Mutex::new(loot_table),
             loot_table_seed,
+            has_loot: std::sync::atomic::AtomicBool::new(has_loot),
+            unpack_lock: std::sync::Mutex::new(()),
         }
     }
 
     /// Writes `LootTable` (and `LootTableSeed` when non-zero) and returns `true` when a pending
     /// loot table is present (callers skip saving `Items`, matching vanilla `trySaveLootTable`).
     pub fn write_nbt(&self, nbt: &mut NbtCompound) -> bool {
+        if !self.has_loot.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         let key = self
             .loot_table
             .lock()
@@ -510,18 +531,29 @@ impl ContainerLoot {
 
     #[must_use]
     pub fn has_loot_table(&self) -> bool {
-        self.loot_table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+        self.has_loot.load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[must_use]
     pub fn loot_table_key(&self) -> Option<String> {
+        if !self.has_loot.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         self.loot_table
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn set_loot_table(&self, loot_table: Option<String>) {
+        let has_loot = loot_table.is_some();
+        let mut guard = self
+            .loot_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = loot_table;
+        self.has_loot
+            .store(has_loot, std::sync::atomic::Ordering::Release);
     }
 
     pub fn unpack_into_slots<const N: usize>(
@@ -529,13 +561,31 @@ impl ContainerLoot {
         items: &std::sync::RwLock<[ItemStack; N]>,
         generate: &mut dyn FnMut(String, i64) -> Vec<ItemStack>,
     ) -> bool {
-        crate::world::loot::unpack_loot_into_slots(
+        if !self.has_loot.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let _unpack_guard = self
+            .unpack_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.has_loot.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let unpacked = crate::world::loot::unpack_loot_into_slots(
             &self.loot_table,
             self.loot_table_seed,
             items,
             generate,
         )
-        .is_some()
+        .is_some();
+        let still_has_loot = self
+            .loot_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        self.has_loot
+            .store(still_has_loot, std::sync::atomic::Ordering::Release);
+        unpacked
     }
 }
 

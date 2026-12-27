@@ -10,6 +10,7 @@ use pumpkin_data::BlockStateId;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod block;
@@ -59,6 +60,11 @@ pub struct DynamicLightEngine {
     /// Border positions inside chunks that were unloaded when a light propagation tried to
     /// cross into them. Re-queued into `nodes_to_check` once the target chunk loads.
     pending_unloaded_neighbors: Mutex<FxHashMap<Vector2<i32>, FxHashSet<BlockPos>>>,
+    /// Fast-path flag: `false` when `pending_unloaded_neighbors` is empty, avoiding a mutex
+    /// lock on every chunk load.
+    has_pending_unloaded: AtomicBool,
+    /// Rate-limits warning logs if `MAX_PENDING_UNLOADED_CHUNKS` is exceeded.
+    warned_unloaded_cap: AtomicBool,
     /// Serialises the flood, and only the flood: two concurrent [`Self::drain_queued`]
     /// would ping-pong between the decrease and the increase loop and never settle.
     /// Holds [`Self::check_pending_nodes`]' set of seen positions, kept between drains so a
@@ -76,6 +82,8 @@ impl DynamicLightEngine {
             sky_increase: SegQueue::new(),
             nodes_to_check: SegQueue::new(),
             pending_unloaded_neighbors: Mutex::new(FxHashMap::with_hasher(FxBuildHasher)),
+            has_pending_unloaded: AtomicBool::new(false),
+            warned_unloaded_cap: AtomicBool::new(false),
             propagate_lock: Mutex::new(FxHashSet::with_hasher(FxBuildHasher)),
         }
     }
@@ -96,11 +104,20 @@ impl DynamicLightEngine {
 
     /// Re-queues any cross-border light updates that hit `chunk_pos` while it was unloaded.
     pub fn on_chunk_loaded(&self, chunk_pos: Vector2<i32>) {
-        let pending = self
-            .pending_unloaded_neighbors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&chunk_pos);
+        if !self.has_pending_unloaded.load(Ordering::Acquire) {
+            return;
+        }
+        let pending = {
+            let mut map = self
+                .pending_unloaded_neighbors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = map.remove(&chunk_pos);
+            if map.is_empty() {
+                self.has_pending_unloaded.store(false, Ordering::Release);
+            }
+            removed
+        };
         if let Some(positions) = pending {
             for pos in positions {
                 self.nodes_to_check.push(pos);
@@ -114,9 +131,19 @@ impl DynamicLightEngine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pending.len() >= MAX_PENDING_UNLOADED_CHUNKS && !pending.contains_key(&chunk_pos) {
-            return;
+            // Evict one arbitrary older entry instead of silently dropping newer active borders,
+            // and log a one-time warning so operators know the cap was reached.
+            if let Some(&evict_key) = pending.keys().next() {
+                pending.remove(&evict_key);
+            }
+            if !self.warned_unloaded_cap.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "DynamicLightEngine pending unloaded neighbor cap ({MAX_PENDING_UNLOADED_CHUNKS} chunks) reached; evicting oldest deferred chunk entries"
+                );
+            }
         }
         pending.entry(chunk_pos).or_default().insert(pos);
+        self.has_pending_unloaded.store(true, Ordering::Release);
     }
 
     /// Re-derives the light at every position queued since the last drain, each one once.

@@ -241,7 +241,7 @@ impl LevelFolder {
 
         let target_format = RegionFormat::from_config(chunk_config);
         for folder in [&region_folder, &entities_folder] {
-            let stats = convert_folder(folder, chunk_config, true).inspect_err(|err| {
+            let stats = convert_folder(folder, chunk_config, false).inspect_err(|err| {
                 error!(
                     "Failed converting region files in {} to {} format: {err}",
                     folder.display(),
@@ -250,7 +250,7 @@ impl LevelFolder {
             })?;
             if stats.regions_converted > 0 {
                 info!(
-                    "Converted {} region(s) ({} chunk(s)) in {} to {} format",
+                    "Converted {} region(s) ({} chunk(s)) in {} to {} format (originals archived in converted_backup/)",
                     stats.regions_converted,
                     stats.chunks_converted,
                     folder.display(),
@@ -786,6 +786,18 @@ impl Level {
         active_chunks: &FxHashSet<Vector2<i32>>,
         random_tick_speed: i64,
     ) {
+        self.get_tick_data_with_order(ticks, active_chunks, random_tick_speed, false);
+    }
+
+    /// Like [`Self::get_tick_data`], optionally sorting `active_chunks` deterministically by
+    /// `(x, z)` when `strict_serial` is enabled so LCG random ticks do not depend on hash order.
+    pub fn get_tick_data_with_order(
+        &self,
+        ticks: &mut TickData,
+        active_chunks: &FxHashSet<Vector2<i32>>,
+        random_tick_speed: i64,
+        strict_serial: bool,
+    ) {
         let samples_per_section = random_tick_speed.max(0);
         ticks.clear();
         ticks.random_ticks.reserve(active_chunks.len() * 3);
@@ -795,7 +807,19 @@ impl Level {
         // 1. Process active chunks (random ticks using vanilla LCG)
         if samples_per_section > 0 {
             let mut lcg = self.random_tick_lcg.load(Ordering::Relaxed);
-            for pos in active_chunks {
+            let ordered_chunks: Vec<Vector2<i32>> = if strict_serial {
+                let mut v: Vec<Vector2<i32>> = active_chunks.iter().copied().collect();
+                v.sort_unstable_by_key(|pos| (pos.x, pos.y));
+                v
+            } else {
+                Vec::new()
+            };
+            let chunk_iter: Box<dyn Iterator<Item = &Vector2<i32>> + '_> = if strict_serial {
+                Box::new(ordered_chunks.iter())
+            } else {
+                Box::new(active_chunks.iter())
+            };
+            for pos in chunk_iter {
                 if let Some(chunk) = self.loaded_chunks.get(pos) {
                     let chunk = chunk.value();
                     let chunk_x_base = chunk.x * 16;

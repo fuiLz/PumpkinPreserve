@@ -318,6 +318,13 @@ impl BlockBehaviour for CrafterBlock {
         args: GetScreenHandlerFactoryArgs<'_>,
     ) -> Option<Box<dyn ScreenHandlerFactory>> {
         let block_entity = args.world.get_block_entity(args.position)?;
+        if args.player.gamemode.load() != pumpkin_util::GameMode::Spectator {
+            crate::block::blocks::chests::unpack_loot_table(
+                args.world,
+                &block_entity,
+                Some(args.player),
+            );
+        }
         let crafter = Arc::downcast::<CrafterBlockEntity>(block_entity).ok()?;
         Some(Box::new(CrafterScreenFactory {
             crafter,

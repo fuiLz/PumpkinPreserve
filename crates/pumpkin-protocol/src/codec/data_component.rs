@@ -238,6 +238,23 @@ fn serialize_consume_effect(
     Ok(())
 }
 
+/// Returns `true` when `id` has a vanilla network stream codec and should be
+/// included in wire `DataComponentPatch` payloads.
+///
+/// Persistent-only components (`map_decorations`, `debug_stick_state`, `recipes`,
+/// `container_loot`) have no vanilla `STREAM_CODEC` and must be omitted from network
+/// serialization rather than emitted with an empty payload.
+#[must_use]
+pub const fn is_network_synchronized(id: DataComponent) -> bool {
+    !matches!(
+        id,
+        DataComponent::MapDecorations
+            | DataComponent::DebugStickState
+            | DataComponent::Recipes
+            | DataComponent::ContainerLoot
+    )
+}
+
 pub(crate) trait DataComponentCodec<Impl: DataComponentImpl> {
     fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError>;
     fn deserialize(seq: &mut impl NetworkReadExt) -> Result<Impl, ReadingError>;
@@ -2556,11 +2573,15 @@ impl DataComponentCodec<Self> for DyeImpl {
 
 impl DataComponentCodec<Self> for MapDecorationsImpl {
     fn serialize(&self, _seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        Ok(())
+        Err(WritingError::Message(
+            "minecraft:map_decorations is not network-synchronized".into(),
+        ))
     }
 
     fn deserialize(_seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        Ok(Self::default())
+        Err(ReadingError::Message(
+            "minecraft:map_decorations is not network-synchronized".into(),
+        ))
     }
 }
 
@@ -2731,13 +2752,15 @@ impl DataComponentCodec<Self> for TrimImpl {
 
 impl DataComponentCodec<Self> for DebugStickStateImpl {
     fn serialize(&self, _seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        Ok(())
+        Err(WritingError::Message(
+            "minecraft:debug_stick_state is not network-synchronized".into(),
+        ))
     }
 
     fn deserialize(_seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        Ok(Self {
-            properties: Vec::new(),
-        })
+        Err(ReadingError::Message(
+            "minecraft:debug_stick_state is not network-synchronized".into(),
+        ))
     }
 }
 
@@ -2953,13 +2976,15 @@ impl DataComponentCodec<Self> for ProvidesBannerPatternsImpl {
 
 impl DataComponentCodec<Self> for RecipesImpl {
     fn serialize(&self, _seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        Ok(())
+        Err(WritingError::Message(
+            "minecraft:recipes is not network-synchronized".into(),
+        ))
     }
 
     fn deserialize(_seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        Ok(Self {
-            recipes: Cow::Borrowed(&[]),
-        })
+        Err(ReadingError::Message(
+            "minecraft:recipes is not network-synchronized".into(),
+        ))
     }
 }
 
@@ -3381,14 +3406,15 @@ impl DataComponentCodec<Self> for LockImpl {
 
 impl DataComponentCodec<Self> for ContainerLootImpl {
     fn serialize(&self, _seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        Ok(())
+        Err(WritingError::Message(
+            "minecraft:container_loot is not network-synchronized".into(),
+        ))
     }
 
     fn deserialize(_seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        Ok(Self {
-            loot_table: String::new(),
-            seed: 0,
-        })
+        Err(ReadingError::Message(
+            "minecraft:container_loot is not network-synchronized".into(),
+        ))
     }
 }
 

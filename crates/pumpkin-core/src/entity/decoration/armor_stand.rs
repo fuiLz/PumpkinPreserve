@@ -205,16 +205,31 @@ impl ArmorStandEntity {
             && !self.is_slot_disabled(slot)
     }
 
+    #[must_use]
+    const fn disabled_slot_bit(slot: &EquipmentSlot, offset: i32) -> i32 {
+        1 << (slot.get_slot_index() + offset)
+    }
+
     pub fn is_slot_disabled(&self, slot: &EquipmentSlot) -> bool {
         let disabled_slots = self.disabled_slots.load(Ordering::Relaxed);
-        let slot_bit = 1 << slot.get_offset_entity_slot_id(0);
-
-        (disabled_slots & slot_bit) != 0
+        (disabled_slots & Self::disabled_slot_bit(slot, 0)) != 0
             || (slot.slot_type() == EquipmentType::Hand && !self.should_show_arms())
     }
 
+    #[must_use]
+    pub fn is_slot_remove_disabled(&self, slot: &EquipmentSlot) -> bool {
+        let disabled_slots = self.disabled_slots.load(Ordering::Relaxed);
+        self.is_slot_disabled(slot) || (disabled_slots & Self::disabled_slot_bit(slot, 8)) != 0
+    }
+
+    #[must_use]
+    pub fn is_slot_place_disabled(&self, slot: &EquipmentSlot) -> bool {
+        let disabled_slots = self.disabled_slots.load(Ordering::Relaxed);
+        self.is_slot_disabled(slot) || (disabled_slots & Self::disabled_slot_bit(slot, 16)) != 0
+    }
+
     pub fn set_slot_disabled(&self, slot: &EquipmentSlot, disabled: bool) {
-        let slot_bit = 1 << slot.get_offset_entity_slot_id(0);
+        let slot_bit = Self::disabled_slot_bit(slot, 0);
         let current = self.disabled_slots.load(Ordering::Relaxed);
 
         let new_val = if disabled {
@@ -241,10 +256,14 @@ impl ArmorStandEntity {
 
     fn break_and_drop_items(&self) {
         let entity = self.get_entity();
-        //let name = entity.custom_name.unwrap_or(entity.get_name());
-
-        //TODO: i am stupid! let armor_stand_item = ItemStack::new_with_component(1, &Item::ARMOR_STAND, vec![(DataComponent::CustomName, self.get_custom_name())]);
-        let armor_stand_item = ItemStack::new(1, &Item::ARMOR_STAND);
+        let mut armor_stand_item = ItemStack::new(1, &Item::ARMOR_STAND);
+        if let Some(custom_name) = entity.custom_name.load().as_ref() {
+            armor_stand_item.set_data_component(
+                pumpkin_data::data_component_impl::CustomNameImpl {
+                    name: custom_name.clone(),
+                },
+            );
+        }
         entity
             .world
             .load()
@@ -352,9 +371,7 @@ impl EntityBase for ArmorStandEntity {
         let mut flags = 0u8;
         // ...
 
-        if let Some(invisible) = nbt.get_bool("Invisible")
-            && invisible
-        {
+        if let Some(invisible) = nbt.get_bool("Invisible") {
             self.get_entity().set_invisible(invisible);
         }
 
@@ -429,7 +446,7 @@ impl EntityBase for ArmorStandEntity {
     fn damage_with_context(
         &self,
         _caller: &dyn EntityBase,
-        _amount: f32,
+        amount: f32,
         damage_type: DamageType,
         _position: Option<Vector3<f64>>,
         source: Option<&dyn EntityBase>,
@@ -468,8 +485,23 @@ impl EntityBase for ArmorStandEntity {
             return false;
         }
 
-        // TODO: IGNITES_ARMOR_STANDS (in_fire, campfire) - set on fire
-        // TODO: BURNS_ARMOR_STANDS (on_fire) - reduce health
+        if damage_type.has_tag(&tag::DamageType::MINECRAFT_IGNITES_ARMOR_STANDS) {
+            if entity.fire_ticks.load(Ordering::Relaxed) <= 0 {
+                self.set_on_fire_for(5.0);
+            }
+            return false;
+        }
+
+        if damage_type.has_tag(&tag::DamageType::MINECRAFT_BURNS_ARMOR_STANDS) {
+            let new_health = self.living_entity.health.load() - amount;
+            if new_health <= 0.5 {
+                self.on_break();
+                super::kill_with_damage(self, &self.last_damage, cause);
+                return true;
+            }
+            self.living_entity.health.store(new_health);
+            return false;
+        }
 
         let can_break = damage_type.has_tag(&tag::DamageType::MINECRAFT_CAN_BREAK_ARMOR_STAND);
         let always_kills =
@@ -483,11 +515,12 @@ impl EntityBase for ArmorStandEntity {
         if let Some(attacker) = attacker
             && let Some(player) = attacker.get_player()
         {
-            if !player
+            let allow_modify = player
                 .abilities
-                .try_lock()
-                .is_ok_and(|a| a.allow_modify_world)
-            {
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .allow_modify_world;
+            if !allow_modify {
                 return false;
             } else if player.is_creative() {
                 Self::spawn_break_particles(entity);
@@ -526,6 +559,97 @@ impl EntityBase for ArmorStandEntity {
             super::kill_with_damage(self, &self.last_damage, cause);
         }
 
+        true
+    }
+
+    fn interact(
+        &self,
+        player: &std::sync::Arc<crate::entity::player::Player>,
+        item_stack: &mut ItemStack,
+    ) -> bool {
+        let allow_modify = player
+            .abilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allow_modify_world;
+        if self.is_marker()
+            || player.gamemode.load() == pumpkin_util::GameMode::Spectator
+            || !allow_modify
+        {
+            return false;
+        }
+
+        let target_slot = if item_stack.is_empty() {
+            let equipment = self
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            [
+                EquipmentSlot::HEAD,
+                EquipmentSlot::CHEST,
+                EquipmentSlot::LEGS,
+                EquipmentSlot::FEET,
+                EquipmentSlot::MAIN_HAND,
+                EquipmentSlot::OFF_HAND,
+            ]
+            .into_iter()
+            .find(|slot| {
+                self.can_use_slot(slot)
+                    && !self.is_slot_remove_disabled(slot)
+                    && !equipment.get(slot).is_empty()
+            })
+        } else {
+            let slot = item_stack
+                .get_data_component::<pumpkin_data::data_component_impl::EquippableImpl>()
+                .map_or(EquipmentSlot::MAIN_HAND, |eq| eq.slot.clone());
+            self.can_use_slot(&slot).then_some(slot)
+        };
+
+        let Some(slot) = target_slot else {
+            return false;
+        };
+
+        let (previous, new_equipped) = {
+            let mut equipment = self
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let existing_is_empty = equipment.get(&slot).is_empty();
+            if existing_is_empty {
+                if item_stack.is_empty() || self.is_slot_place_disabled(&slot) {
+                    return false;
+                }
+            } else if self.is_slot_remove_disabled(&slot) || item_stack.item_count > 1 {
+                return false;
+            }
+
+            let new_equipped = if item_stack.is_empty() {
+                ItemStack::EMPTY.clone()
+            } else if player.is_creative() {
+                item_stack.copy_with_count(1)
+            } else {
+                let taken = item_stack.copy_with_count(1);
+                item_stack.decrement(1);
+                taken
+            };
+            let previous = equipment.put(&slot, new_equipped.clone());
+            (previous, new_equipped)
+        };
+
+        if !previous.is_empty() && item_stack.is_empty() {
+            *item_stack = previous;
+        } else if !previous.is_empty() && !player.is_creative() {
+            let entity = self.get_entity();
+            entity
+                .world
+                .load()
+                .drop_stack(&entity.block_pos.load(), previous);
+        }
+
+        self.living_entity
+            .send_equipment_changes(&[(slot, new_equipped)]);
         true
     }
 
@@ -750,6 +874,98 @@ mod tests {
         assert!(dropped_items.contains(&&Item::DIAMOND_HELMET));
         assert!(dropped_items.contains(&&Item::IRON_SWORD));
         assert_eq!(dropped_items.len(), 3);
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_slots_use_distinct_slot_indices() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let stand = ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        ));
+        stand.set_show_arms(true);
+
+        let all_slots = [
+            (EquipmentSlot::MAIN_HAND, 0),
+            (EquipmentSlot::FEET, 1),
+            (EquipmentSlot::LEGS, 2),
+            (EquipmentSlot::CHEST, 3),
+            (EquipmentSlot::HEAD, 4),
+            (EquipmentSlot::OFF_HAND, 5),
+        ];
+
+        for (target_slot, expected_index) in &all_slots {
+            assert_eq!(target_slot.get_slot_index(), *expected_index);
+            stand.disabled_slots.store(0, Ordering::Relaxed);
+            stand.set_slot_disabled(target_slot, true);
+            assert_eq!(
+                stand.disabled_slots.load(Ordering::Relaxed),
+                1 << expected_index
+            );
+
+            for (other_slot, _) in &all_slots {
+                let expected = other_slot == target_slot;
+                assert_eq!(stand.is_slot_disabled(other_slot), expected);
+                assert_eq!(stand.is_slot_remove_disabled(other_slot), expected);
+                assert_eq!(stand.is_slot_place_disabled(other_slot), expected);
+            }
+        }
+
+        // Hand slots are disabled when ShowArms is false regardless of DisabledSlots.
+        stand.disabled_slots.store(0, Ordering::Relaxed);
+        stand.set_show_arms(false);
+        assert!(stand.is_slot_disabled(&EquipmentSlot::MAIN_HAND));
+        assert!(stand.is_slot_disabled(&EquipmentSlot::OFF_HAND));
+        assert!(!stand.is_slot_disabled(&EquipmentSlot::FEET));
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_slots_tiers_control_all_remove_and_place() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let stand = ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        ));
+        stand.set_show_arms(true);
+
+        let slot = EquipmentSlot::HEAD;
+        let idx = slot.get_slot_index();
+
+        // Tier 0 (1 << idx): disables all interactions.
+        stand.disabled_slots.store(1 << idx, Ordering::Relaxed);
+        assert!(stand.is_slot_disabled(&slot));
+        assert!(stand.is_slot_remove_disabled(&slot));
+        assert!(stand.is_slot_place_disabled(&slot));
+
+        // Tier 1 (1 << (idx + 8)): disables removing/replacing existing item only.
+        stand
+            .disabled_slots
+            .store(1 << (idx + 8), Ordering::Relaxed);
+        assert!(!stand.is_slot_disabled(&slot));
+        assert!(stand.is_slot_remove_disabled(&slot));
+        assert!(!stand.is_slot_place_disabled(&slot));
+
+        // Tier 2 (1 << (idx + 16)): disables placing into an empty slot only.
+        stand
+            .disabled_slots
+            .store(1 << (idx + 16), Ordering::Relaxed);
+        assert!(!stand.is_slot_disabled(&slot));
+        assert!(!stand.is_slot_remove_disabled(&slot));
+        assert!(stand.is_slot_place_disabled(&slot));
+
+        // Other slots are unaffected.
+        assert!(!stand.is_slot_place_disabled(&EquipmentSlot::CHEST));
+        assert!(!stand.is_slot_remove_disabled(&EquipmentSlot::CHEST));
 
         world.level.shutdown().await;
         Ok(())

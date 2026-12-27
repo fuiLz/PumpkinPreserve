@@ -87,8 +87,15 @@ pub type LoggerOption = Option<(ReadlineLogWrapper, LevelFilter, LoggingConfig)>
 pub static LOGGER_IMPL: LazyLock<Arc<OnceLock<LoggerOption>>> =
     LazyLock::new(|| Arc::new(OnceLock::new()));
 
-#[expect(clippy::print_stderr, clippy::too_many_lines)]
 pub fn init_logger(advanced_config: &AdvancedConfiguration) {
+    init_logger_with_tap(advanced_config, None);
+}
+
+#[expect(clippy::print_stderr, clippy::too_many_lines)]
+pub fn init_logger_with_tap(
+    advanced_config: &AdvancedConfiguration,
+    log_tap: Option<crate::logging::LogTap>,
+) {
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::fmt;
 
@@ -143,17 +150,17 @@ pub fn init_logger(advanced_config: &AdvancedConfiguration) {
                         let boxed: Box<dyn rustyline::ExternalPrinter + Send> = Box::new(p);
                         boxed
                     });
-                    (ConsoleWriter::new(printer), Some(rl))
+                    (ConsoleWriter::new_with_tap(printer, log_tap), Some(rl))
                 }
                 Err(e) => {
                     eprintln!(
                         "Failed to initialize console input ({e}); falling back to simple logger"
                     );
-                    (ConsoleWriter::new(None), None)
+                    (ConsoleWriter::new_with_tap(None, log_tap), None)
                 }
             }
         } else {
-            (ConsoleWriter::new(None), None)
+            (ConsoleWriter::new_with_tap(None, log_tap), None)
         };
 
         let console_filter = filter_fn(|metadata| metadata.target() != FILE_ONLY_TARGET);
@@ -222,6 +229,32 @@ pub static STOP_INTERRUPT: LazyLock<CancellationToken> = LazyLock::new(Cancellat
 pub static SERVER_IS_STOPPING: AtomicBool = AtomicBool::new(false);
 pub static CRASH_REPORT: OnceLock<CrashReport> = OnceLock::new();
 pub static SERVER_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+/// Set to `true` when the embedded panel or scheduler requests a graceful restart.
+pub static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Exit code used under systemd (`RestartForceExitStatus=75`) to trigger a clean restart.
+pub const RESTART_EXIT_CODE: i32 = 75;
+
+pub fn request_restart() {
+    RESTART_REQUESTED.store(true, Ordering::Release);
+    SERVER_EXIT_CODE.store(RESTART_EXIT_CODE, Ordering::Release);
+    stop_server();
+}
+
+/// Executes a command line as the server console (firing `ServerCommandEvent` first).
+pub async fn execute_console_command(server: &Arc<Server>, command: String) {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let mut event = ServerCommandEvent::new(trimmed.to_string());
+    event = server.plugin_manager.fire(server, event).await;
+    if !event.cancelled {
+        server.command_dispatcher.load().handle_command(
+            &command::CommandSender::Console.into_source(server),
+            trimmed,
+        );
+    }
+}
 
 pub fn stop_server() {
     SHOULD_STOP.store(true, Ordering::Release);
@@ -798,14 +831,7 @@ fn setup_stdin_console(server: &Arc<Server>) {
             let Some(command) = command else {
                 break;
             };
-            let mut event = ServerCommandEvent::new(command.clone());
-            event = server_clone.plugin_manager.fire(&server_clone, event).await;
-            if !event.cancelled {
-                server_clone.command_dispatcher.load().handle_command(
-                    &command::CommandSender::Console.into_source(&server_clone),
-                    command.as_str(),
-                );
-            }
+            execute_console_command(&server_clone, command).await;
         }
     });
 }

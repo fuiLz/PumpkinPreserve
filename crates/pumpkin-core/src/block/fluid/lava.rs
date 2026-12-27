@@ -179,25 +179,34 @@ impl FluidBehaviour for FlowingLava {
         if !base_entity.is_fire_immune() {
             entity.set_on_fire_for(15.0);
 
-            // Also apply lava damage
-            base_entity.damage(entity, 4.0, DamageType::LAVA);
+            // Also apply lava damage and vanilla generic burn sound when damage lands.
+            if base_entity.damage(entity, 4.0, DamageType::LAVA) {
+                base_entity.world.load().play_sound(
+                    pumpkin_data::sound::Sound::EntityGenericBurn,
+                    pumpkin_data::sound::SoundCategory::Neutral,
+                    &base_entity.pos.load(),
+                );
+            }
         }
     }
 
     fn random_tick(&self, _fluid: &'static Fluid, world: &Arc<World>, block_pos: &BlockPos) {
+        use rand::RngExt;
+
         if !Self::can_spread_fire_around(world, block_pos) {
             return;
         }
 
-        let passes = rand::random_range(0..3);
+        let mut rng = rand::rng();
+        let passes = rng.random_range(0..3);
         if passes > 0 {
             let mut test_pos = *block_pos;
 
             for _ in 0..passes {
                 test_pos = test_pos.offset(Vector3::new(
-                    rand::random_range(-1..=1),
+                    rng.random_range(-1..=1),
                     1,
-                    rand::random_range(-1..=1),
+                    rng.random_range(-1..=1),
                 ));
 
                 let Some(state_id) = world.get_block_state_id_if_loaded(&test_pos) else {
@@ -217,9 +226,9 @@ impl FluidBehaviour for FlowingLava {
         } else {
             for _ in 0..3 {
                 let test_pos = block_pos.offset(Vector3::new(
-                    rand::random_range(-1..=1),
+                    rng.random_range(-1..=1),
                     0,
-                    rand::random_range(-1..=1),
+                    rng.random_range(-1..=1),
                 ));
 
                 let Some(test_state) = world.get_block_state_if_loaded(&test_pos) else {

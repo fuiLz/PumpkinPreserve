@@ -453,6 +453,7 @@ impl Chunk {
                             references: 0,
                             bounding_box,
                             pieces,
+                            raw_nbt: None,
                         },
                     );
                 }
