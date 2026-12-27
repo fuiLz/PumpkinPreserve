@@ -1017,14 +1017,33 @@ impl ItemStack {
         if let Some(tag) = compound.get_compound("components") {
             for (name, data) in &tag.child_tags {
                 if let Some(name) = name.strip_prefix("!") {
-                    let id = DataComponent::try_from_name(name)?;
+                    let Some(id) = DataComponent::try_from_name(name) else {
+                        tracing::warn!(
+                            "Skipping unknown removed data component '!{name}' on item '{}'",
+                            item.registry_key
+                        );
+                        continue;
+                    };
                     if id.is_persistent() {
                         item_stack.patch.push((id, None));
                     }
                 } else {
-                    let id = DataComponent::try_from_name(name)?;
+                    let Some(id) = DataComponent::try_from_name(name) else {
+                        tracing::warn!(
+                            "Skipping unknown data component '{name}' on item '{}'",
+                            item.registry_key
+                        );
+                        continue;
+                    };
                     if id.is_persistent() {
-                        item_stack.patch.push((id, Some(read_data(id, data)?)));
+                        if let Some(component) = read_data(id, data) {
+                            item_stack.patch.push((id, Some(component)));
+                        } else {
+                            tracing::warn!(
+                                "Skipping unreadable data component '{name}' on item '{}'",
+                                item.registry_key
+                            );
+                        }
                     }
                 }
             }
@@ -1385,25 +1404,55 @@ mod tests {
 
     #[test]
     fn map_decorations_survives_item_stack_nbt_roundtrip() {
+        let mut decorations = std::collections::BTreeMap::new();
+        decorations.insert(
+            "target".to_string(),
+            crate::data_component_impl::MapDecorationEntry {
+                decoration_type: Cow::Borrowed("minecraft:monument"),
+                x: 64.0,
+                z: -128.0,
+                rotation: 180.0,
+            },
+        );
+        let expected = MapDecorationsImpl { decorations };
         let mut stack = ItemStack::new(1, &Item::FILLED_MAP);
         stack.patch.push((
             DataComponent::MapDecorations,
-            Some(MapDecorationsImpl.to_dyn()),
+            Some(expected.clone().to_dyn()),
         ));
 
         let compound = stack.to_nbt().expect("stack saves");
         let bytes = Nbt::new(String::new(), compound).write();
         let mut reader = NbtReadHelperJava::new(Cursor::new(bytes.as_ref()));
-        let decoded = Nbt::read(&mut reader).expect("written item stack should re-read");
-        let components = decoded
-            .root_tag
-            .get_compound("components")
-            .expect("components compound should survive");
+        let decoded_nbt = Nbt::read(&mut reader).expect("written item stack should re-read");
+        let decoded_stack =
+            ItemStack::read_item_stack(&decoded_nbt.root_tag).expect("stack should decode");
 
-        assert!(matches!(
-            components.get("minecraft:map_decorations"),
-            Some(NbtTag::Compound(_))
-        ));
+        assert_eq!(
+            decoded_stack.get_data_component::<MapDecorationsImpl>(),
+            Some(&expected)
+        );
+    }
+
+    #[test]
+    fn read_item_stack_skips_unknown_components_and_preserves_valid_ones() {
+        let mut components = NbtCompound::new();
+        components.put_compound("minecraft:unbreakable", NbtCompound::new());
+        components.put_string("mod:unknown_component", "future_data".to_string());
+        components.put_compound("!mod:unknown_removed", NbtCompound::new());
+        components.put_int("minecraft:repair_cost", 7);
+
+        let mut nbt = NbtCompound::new();
+        nbt.put_string("id", "minecraft:diamond_sword".to_string());
+        nbt.put_int("count", 1);
+        nbt.put_compound("components", components);
+
+        let decoded =
+            ItemStack::read_item_stack(&nbt).expect("unknown components must not drop stack");
+        assert_eq!(decoded.item, &Item::DIAMOND_SWORD);
+        assert_eq!(decoded.item_count, 1);
+        assert!(decoded.is_unbreakable());
+        assert_eq!(decoded.get_repair_cost(), 7);
     }
 
     // ── damage_item ───────────────────────────────────────────────

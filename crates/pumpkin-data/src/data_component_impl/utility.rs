@@ -486,17 +486,84 @@ impl DataComponentImpl for MapIdImpl {
     default_impl!(MapId);
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub struct MapDecorationsImpl;
+#[derive(Clone, Debug)]
+pub struct MapDecorationEntry {
+    pub decoration_type: Cow<'static, str>,
+    pub x: f64,
+    pub z: f64,
+    pub rotation: f32,
+}
+
+impl PartialEq for MapDecorationEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.decoration_type == other.decoration_type
+            && self.x.to_bits() == other.x.to_bits()
+            && self.z.to_bits() == other.z.to_bits()
+            && self.rotation.to_bits() == other.rotation.to_bits()
+    }
+}
+
+impl Eq for MapDecorationEntry {}
+
+impl std::hash::Hash for MapDecorationEntry {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.decoration_type.hash(state);
+        self.x.to_bits().hash(state);
+        self.z.to_bits().hash(state);
+        self.rotation.to_bits().hash(state);
+    }
+}
+
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+pub struct MapDecorationsImpl {
+    pub decorations: std::collections::BTreeMap<String, MapDecorationEntry>,
+}
+
+#[expect(
+    non_upper_case_globals,
+    reason = "generated item defaults reference &MapDecorationsImpl as a value"
+)]
+pub const MapDecorationsImpl: MapDecorationsImpl = MapDecorationsImpl {
+    decorations: std::collections::BTreeMap::new(),
+};
+
 impl MapDecorationsImpl {
-    pub const fn read_data(_data: &NbtTag) -> Option<Self> {
-        Some(Self)
+    #[must_use]
+    pub fn read_data(data: &NbtTag) -> Option<Self> {
+        let compound = data.extract_compound()?;
+        let mut decorations = std::collections::BTreeMap::new();
+        for (name, entry_tag) in &compound.child_tags {
+            let entry = entry_tag.extract_compound()?;
+            let decoration_type = entry.get_string("type")?.to_string();
+            let x = entry.get_numeric_double("x")?;
+            let z = entry.get_numeric_double("z")?;
+            let rotation = entry.get_numeric_float("rotation")?;
+            decorations.insert(
+                name.to_string(),
+                MapDecorationEntry {
+                    decoration_type: Cow::Owned(decoration_type),
+                    x,
+                    z,
+                    rotation,
+                },
+            );
+        }
+        Some(Self { decorations })
     }
 }
 impl DataComponentImpl for MapDecorationsImpl {
     // TAG_End would close the surrounding components compound and corrupt the chunk.
     fn write_data(&self) -> NbtTag {
-        NbtTag::Compound(NbtCompound::new())
+        let mut compound = NbtCompound::new();
+        for (name, entry) in &self.decorations {
+            let mut entry_compound = NbtCompound::new();
+            entry_compound.put_string("type", entry.decoration_type.to_string());
+            entry_compound.put_double("x", entry.x);
+            entry_compound.put_double("z", entry.z);
+            entry_compound.put_float("rotation", entry.rotation);
+            compound.put_compound(name, entry_compound);
+        }
+        NbtTag::Compound(compound)
     }
     default_impl!(MapDecorations);
 }
@@ -1340,5 +1407,44 @@ mod tests {
         assert!(contents.try_insert(&mut more_diamonds));
         assert_eq!(contents.items[0].item.id, Item::DIAMOND.id);
         assert_eq!(contents.items[0].item_count, 7);
+    }
+
+    #[test]
+    fn map_decorations_nbt_round_trip() -> Result<(), &'static str> {
+        use super::{DataComponentImpl, MapDecorationEntry, MapDecorationsImpl};
+        use pumpkin_nbt::tag::NbtTag;
+        use std::borrow::Cow;
+
+        let mut decorations = std::collections::BTreeMap::new();
+        decorations.insert(
+            "+".to_string(),
+            MapDecorationEntry {
+                decoration_type: Cow::Borrowed("minecraft:mansion"),
+                x: 128.5,
+                z: -256.25,
+                rotation: 180.0,
+            },
+        );
+        decorations.insert(
+            "home".to_string(),
+            MapDecorationEntry {
+                decoration_type: Cow::Borrowed("minecraft:red_x"),
+                x: -10.0,
+                z: 42.0,
+                rotation: 90.0,
+            },
+        );
+        let original = MapDecorationsImpl { decorations };
+        let encoded = original.write_data();
+        let decoded = MapDecorationsImpl::read_data(&encoded).ok_or("failed to decode")?;
+        assert_eq!(decoded, original);
+
+        let empty = MapDecorationsImpl::default();
+        let decoded_empty =
+            MapDecorationsImpl::read_data(&empty.write_data()).ok_or("failed to decode empty")?;
+        assert_eq!(decoded_empty, empty);
+
+        assert!(MapDecorationsImpl::read_data(&NbtTag::Int(1)).is_none());
+        Ok(())
     }
 }

@@ -129,6 +129,7 @@ impl std::fmt::Debug for ContainerImpl {
 }
 impl ContainerImpl {
     pub const MAX_SIZE: usize = 256;
+    pub const MAX_NESTING_DEPTH: usize = 32;
 
     /// Returns slots through the last item, keeping the last entry for each index.
     #[must_use]
@@ -144,6 +145,27 @@ impl ContainerImpl {
     }
 
     pub fn read_data(tag: &NbtTag) -> Option<Self> {
+        thread_local! {
+            static CONTAINER_READ_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct DepthGuard;
+        impl Drop for DepthGuard {
+            fn drop(&mut self) {
+                CONTAINER_READ_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+            }
+        }
+
+        let current_depth = CONTAINER_READ_DEPTH.with(std::cell::Cell::get);
+        if current_depth >= Self::MAX_NESTING_DEPTH {
+            tracing::warn!(
+                "ContainerImpl NBT nesting exceeded maximum depth ({})",
+                Self::MAX_NESTING_DEPTH
+            );
+            return None;
+        }
+        CONTAINER_READ_DEPTH.with(|depth| depth.set(current_depth + 1));
+        let _guard = DepthGuard;
+
         let mut items = Vec::new();
         if let NbtTag::List(l) = tag {
             for item_tag in l {
@@ -663,6 +685,44 @@ mod tests {
             return Err("expected one slot");
         };
         assert_eq!(stack.item, &Item::DIAMOND);
+        Ok(())
+    }
+
+    #[test]
+    fn container_enforces_recursion_depth_limit() -> Result<(), &'static str> {
+        // Build a nested container deeper than MAX_NESTING_DEPTH.
+        let mut current_item = NbtCompound::new();
+        current_item.put_string("id", "minecraft:diamond".to_string());
+        current_item.put_int("count", 1);
+
+        let total_layers = ContainerImpl::MAX_NESTING_DEPTH + 10;
+        for _ in 0..total_layers {
+            let mut entry = NbtCompound::new();
+            entry.put_int("slot", 0);
+            entry.put_compound("item", current_item);
+
+            let mut components = NbtCompound::new();
+            components.put_list("minecraft:container", vec![NbtTag::Compound(entry)]);
+
+            let mut shulker = NbtCompound::new();
+            shulker.put_string("id", "minecraft:shulker_box".to_string());
+            shulker.put_int("count", 1);
+            shulker.put_compound("components", components);
+            current_item = shulker;
+        }
+
+        let decoded = crate::item_stack::ItemStack::read_item_stack(&current_item)
+            .ok_or("outer shulker should still decode")?;
+        let mut depth = 0usize;
+        let mut cursor = &decoded;
+        while let Some(container) = cursor.get_data_component::<ContainerImpl>() {
+            let Some((_, next)) = container.items.first() else {
+                break;
+            };
+            depth += 1;
+            cursor = next;
+        }
+        assert_eq!(depth, ContainerImpl::MAX_NESTING_DEPTH);
         Ok(())
     }
 }
