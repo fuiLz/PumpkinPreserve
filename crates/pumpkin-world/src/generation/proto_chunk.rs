@@ -205,6 +205,9 @@ pub struct ProtoChunk {
     pub flat_motion_blocking_no_leaves_height_map: [i16; CHUNK_AREA],
     pub(crate) structure_starts: FxHashMap<StructureKeys, StructureInstance>,
     pub(crate) structure_references: Vec<(StructureKeys, Arc<Mutex<StructurePiecesCollector>>)>,
+    pub(crate) structure_reference_positions:
+        FxHashMap<StructureKeys, Vec<pumpkin_util::math::vector2::Vector2<i32>>>,
+    pub(crate) persisted_structures: crate::chunk::ChunkStructures,
 
     height: u16,
     bottom_y: i8,
@@ -483,6 +486,7 @@ impl ProtoChunk {
     }
 
     #[must_use]
+    #[expect(clippy::too_many_lines)]
     pub fn new(x: i32, z: i32, generator: &super::generator::WorldGenerator) -> Self {
         let dimension = generator.dimension();
         let height = dimension.height as u16;
@@ -559,6 +563,8 @@ impl ProtoChunk {
             flat_motion_blocking_no_leaves_height_map: default_heightmap,
             structure_starts: FxHashMap::default(),
             structure_references: Vec::new(),
+            structure_reference_positions: FxHashMap::default(),
+            persisted_structures: crate::chunk::ChunkStructures::default(),
             height,
             bottom_y,
             generation_height,
@@ -649,6 +655,11 @@ impl ProtoChunk {
         }
         proto_chunk.preserved_tags = chunk_data
             .preserved_tags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        proto_chunk.persisted_structures = chunk_data
+            .structures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
@@ -2327,7 +2338,11 @@ impl ProtoChunk {
         chunk_min_y: i32,
         chunk_height: u16,
         wanted: impl Fn(StructureKeys) -> bool,
-    ) -> Vec<(StructureKeys, Arc<Mutex<StructurePiecesCollector>>)> {
+    ) -> Vec<(
+        StructureKeys,
+        pumpkin_util::math::vector2::Vector2<i32>,
+        Arc<Mutex<StructurePiecesCollector>>,
+    )> {
         let StructureContext {
             generator,
             starts,
@@ -2467,7 +2482,14 @@ impl ProtoChunk {
                                 .get_adjusted_bounding_box(&entry.structure)
                                 .intersects_raw_xz(start_x, start_z, end_x, end_z)
                         {
-                            references.push((entry.structure, start_data.collector));
+                            references.push((
+                                entry.structure,
+                                pumpkin_util::math::vector2::Vector2::new(
+                                    candidate_chunk_x,
+                                    candidate_chunk_z,
+                                ),
+                                start_data.collector,
+                            ));
                         }
                         break;
                     }
@@ -2509,11 +2531,15 @@ impl ProtoChunk {
             |_| true,
         );
 
-        for (key, pos) in references {
+        for (key, start_chunk_pos, pos) in references {
             self.structure_starts
                 .entry(key)
                 .or_insert_with(|| StructureInstance::Reference(pos.clone()));
             self.structure_references.push((key, pos));
+            let entry = self.structure_reference_positions.entry(key).or_default();
+            if !entry.contains(&start_chunk_pos) {
+                entry.push(start_chunk_pos);
+            }
         }
 
         self.stage = StagedChunkEnum::StructureReferences;

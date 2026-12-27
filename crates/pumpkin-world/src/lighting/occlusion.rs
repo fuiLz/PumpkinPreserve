@@ -147,6 +147,7 @@ fn faces_of(state_id: BlockStateId) -> Faces {
 }
 
 /// Whether `face` of `state_id` alone covers the whole face.
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub fn face_occludes(state_id: BlockStateId, face: BlockDirection) -> bool {

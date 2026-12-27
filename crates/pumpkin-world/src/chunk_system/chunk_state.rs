@@ -279,6 +279,7 @@ impl Chunk {
         heightmaps
     }
 
+    #[expect(clippy::too_many_lines)]
     pub fn upgrade_to_level_chunk(
         &mut self,
         dimension: &Dimension,
@@ -306,6 +307,7 @@ impl Chunk {
                 custom_data: Mutex::new(NbtCompound::new()),
                 sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
                 preserved_tags: Mutex::new(NbtCompound::new()),
+                structures: Mutex::new(crate::chunk::ChunkStructures::default()),
                 structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
             })),
         ) {
@@ -375,6 +377,14 @@ impl Chunk {
             arc_swap::ArcSwapOption::empty()
         };
 
+        let structures = Self::build_persisted_structures(
+            proto_chunk.x,
+            proto_chunk.z,
+            proto_chunk.persisted_structures,
+            &proto_chunk.structure_starts,
+            proto_chunk.structure_reference_positions,
+        );
+
         let chunk = ChunkData {
             light_engine: Mutex::new(light_data),
             light_populated: AtomicBool::new(is_lit),
@@ -396,6 +406,7 @@ impl Chunk {
             custom_data: Mutex::new(proto_chunk.custom_data),
             sky_light_height_cache: std::sync::atomic::AtomicU32::new(proto_chunk.sky_light_height),
             preserved_tags: Mutex::new(proto_chunk.preserved_tags),
+            structures: Mutex::new(structures),
             structure_spawn_bounds,
         };
 
@@ -406,6 +417,56 @@ impl Chunk {
         }
 
         *self = Self::Level(Arc::new(chunk));
+    }
+
+    fn build_persisted_structures(
+        chunk_x: i32,
+        chunk_z: i32,
+        mut structures: crate::chunk::ChunkStructures,
+        structure_starts: &FxHashMap<
+            pumpkin_data::structures::StructureKeys,
+            crate::generation::structure::structures::StructureInstance,
+        >,
+        structure_reference_positions: FxHashMap<
+            pumpkin_data::structures::StructureKeys,
+            Vec<pumpkin_util::math::vector2::Vector2<i32>>,
+        >,
+    ) -> crate::chunk::ChunkStructures {
+        for (key, inst) in structure_starts {
+            if let crate::generation::structure::structures::StructureInstance::Start(pos) = inst {
+                let mut collector = pos
+                    .collector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !collector.pieces.is_empty() {
+                    let bounding_box = collector.get_adjusted_bounding_box(key);
+                    let pieces = collector
+                        .pieces
+                        .iter()
+                        .map(|p| p.bounding_box())
+                        .collect::<Box<[_]>>();
+                    structures.starts.insert(
+                        *key,
+                        crate::chunk::PersistedStructureStart {
+                            chunk_x,
+                            chunk_z,
+                            references: 0,
+                            bounding_box,
+                            pieces,
+                        },
+                    );
+                }
+            }
+        }
+        for (key, positions) in structure_reference_positions {
+            let entry = structures.references.entry(key).or_default();
+            for pos in positions {
+                if !entry.contains(&pos) {
+                    entry.push(pos);
+                }
+            }
+        }
+        structures
     }
 }
 

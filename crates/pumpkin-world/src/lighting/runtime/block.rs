@@ -1,16 +1,34 @@
 //! Block light. Vanilla `BlockLightEngine`.
 
-use super::{DynamicLightEngine, Increase};
+use super::{Decrease, DynamicLightEngine, Increase};
 use crate::lighting::chunk_access::ChunkCursor;
 use crate::lighting::decayed;
 use crate::lighting::occlusion;
 use crate::lighting::provider::BlockLightProvider;
-use pumpkin_data::BlockDirection;
+use pumpkin_data::{BlockDirection, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
 
 impl DynamicLightEngine {
     pub fn queue_block_light_decrease(&self, pos: BlockPos, level: u8) {
-        self.block_decrease.push((pos, level));
+        self.block_decrease.push((
+            pos,
+            Decrease {
+                level,
+                from_empty_shape: false,
+            },
+        ));
+    }
+
+    /// Vanilla `QueueEntry.decreaseAllDirections`: initial hop from a changed block treats
+    /// the source shape as empty so a newly placed occluder still darkens what it cut off.
+    fn queue_block_light_decrease_from_changed(&self, pos: BlockPos, level: u8) {
+        self.block_decrease.push((
+            pos,
+            Decrease {
+                level,
+                from_empty_shape: true,
+            },
+        ));
     }
 
     /// Spreads the light already stored at `pos`.
@@ -45,7 +63,7 @@ impl DynamicLightEngine {
         let Some((light_level, from_id)) = Self::increase_source(cursor, pos, entry, true) else {
             return;
         };
-        Self::for_each_neighbor(cursor, pos, |chunk, cell, neighbor_pos, dir| {
+        self.for_each_neighbor(cursor, pos, |chunk, cell, neighbor_pos, dir| {
             if let Some(new_light) = ChunkCursor::raise_light::<BlockLightProvider>(
                 chunk,
                 cell,
@@ -63,8 +81,9 @@ impl DynamicLightEngine {
         &self,
         cursor: &mut ChunkCursor,
         pos: &BlockPos,
-        removed_light_level: u8,
+        entry: Decrease,
     ) {
+        let removed_light_level = entry.level;
         // `None` is unloaded or out of range, not dark. A fabricated 0 passes the guard below,
         // darkening the loaded cross-border neighbours from a source that was never read.
         let Some(current_level) = cursor.block_light(pos) else {
@@ -74,13 +93,18 @@ impl DynamicLightEngine {
         // Only propagate decrease if this position hasn't already been reset to 0
         // This prevents positions that were intentionally set to 0 from propagating light
         if current_level == 0 && removed_light_level > 0 {
+            let from_state_id = if entry.from_empty_shape {
+                BlockStateId::AIR
+            } else {
+                cursor.block_state(pos).id
+            };
             // This position was already darkened, so propagate the darkness to neighbors
-            Self::for_each_neighbor(cursor, pos, |chunk, cell, neighbor_pos, dir| {
+            self.for_each_neighbor(cursor, pos, |chunk, cell, neighbor_pos, dir| {
                 ChunkCursor::lower_light::<BlockLightProvider, _>(
                     chunk,
                     cell,
                     |neighbor_light, state_id| {
-                        if occlusion::face_occludes(state_id, dir.opposite()) {
+                        if occlusion::shape_occludes(from_state_id, state_id, dir) {
                             return (None, ());
                         }
                         let neighbor_state = state_id.to_state();
@@ -124,7 +148,7 @@ impl DynamicLightEngine {
         // can still reach this cell, and the decrease pulls it back in from the neighbours.
         if expected_light < current_light {
             cursor.set_block_light(&pos, 0);
-            self.queue_block_light_decrease(pos, current_light);
+            self.queue_block_light_decrease_from_changed(pos, current_light);
         } else {
             self.pull_block_light_in(cursor, pos, expected_light);
         }

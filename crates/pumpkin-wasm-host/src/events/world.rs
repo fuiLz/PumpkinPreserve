@@ -20,6 +20,7 @@ pub(super) fn chunk(x: i32, z: i32) -> ChunkData {
         custom_data: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
         sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
         preserved_tags: std::sync::Mutex::new(pumpkin_nbt::compound::NbtCompound::new()),
+        structures: std::sync::Mutex::new(pumpkin_world::chunk::ChunkStructures::default()),
         structure_spawn_bounds: pumpkin_world::chunk::StructureSpawnCache::empty(),
     }
 }

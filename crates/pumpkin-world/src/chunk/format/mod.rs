@@ -884,6 +884,10 @@ impl ChunkData {
             .or_else(|| root_tag.get_compound("BukkitValues"))
             .cloned()
             .unwrap_or_default();
+        let structures = root_tag
+            .get_compound("structures")
+            .map(crate::chunk::ChunkStructures::from_nbt)
+            .unwrap_or_default();
 
         Ok(Self {
             section,
@@ -904,6 +908,7 @@ impl ChunkData {
             custom_data: std::sync::Mutex::new(custom_data),
             sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
             preserved_tags: std::sync::Mutex::new(preserved_root_tags(&root_tag)),
+            structures: std::sync::Mutex::new(structures),
             structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
         })
     }
@@ -1147,6 +1152,20 @@ impl ChunkData {
             root_compound.put_compound("PumpkinCustomData", custom_data.clone());
         }
 
+        let structures = self
+            .structures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !structures.is_empty() {
+            let mut structures_comp = root_compound
+                .get_compound("structures")
+                .cloned()
+                .unwrap_or_default();
+            structures.merge_into_nbt(&mut structures_comp);
+            root_compound.put_compound("structures", structures_comp);
+        }
+        drop(structures);
+
         let nbt = pumpkin_nbt::Nbt::from(root_compound);
         nbt.try_write().map_err(Into::into)
     }
@@ -1192,10 +1211,24 @@ impl ChunkData {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::lighting::SkyLightHeightMigration::persist_locked(self, &mut custom_data);
-        let preserved_tags = self
-            .preserved_tags
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let preserved_tags = {
+            let mut tags = self
+                .preserved_tags
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let structures = self
+                .structures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !structures.is_empty() {
+                let mut structures_comp =
+                    tags.get_compound("structures").cloned().unwrap_or_default();
+                structures.merge_into_nbt(&mut structures_comp);
+                tags.put_compound("structures", structures_comp);
+            }
+            tags
+        };
 
         let ws = heightmap_lock
             .world_surface
@@ -1859,6 +1892,10 @@ impl ChunkData {
         } else {
             status
         };
+        let structures = preserved_tags
+            .get_compound("structures")
+            .map(crate::chunk::ChunkStructures::from_nbt)
+            .unwrap_or_default();
 
         Ok(Self {
             section,
@@ -1879,6 +1916,7 @@ impl ChunkData {
             custom_data: std::sync::Mutex::new(custom_data),
             sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
             preserved_tags: std::sync::Mutex::new(preserved_tags),
+            structures: std::sync::Mutex::new(structures),
             structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
         })
     }
@@ -3079,5 +3117,82 @@ mod tests {
                 ChunkParsingError::UnsupportedDataVersion(_)
             ))
         ));
+    }
+
+    #[test]
+    fn structures_starts_and_references_roundtrip_anvil_and_pump() {
+        use crate::chunk::{
+            ChunkData, ChunkStructureBounds, ChunkStructures, PersistedStructureStart,
+        };
+        use pumpkin_data::structures::StructureKeys;
+        use pumpkin_util::math::block_box::BlockBox;
+        use pumpkin_util::math::vector2::Vector2;
+
+        let chunk = ChunkData::empty(-3, 5);
+        let fortress_piece = BlockBox::new(-48, 48, 80, -33, 64, 95);
+        let start = PersistedStructureStart {
+            chunk_x: -3,
+            chunk_z: 5,
+            references: 2,
+            bounding_box: fortress_piece,
+            pieces: Box::new([fortress_piece]),
+        };
+        {
+            let mut structures = chunk.structures.lock().unwrap();
+            structures
+                .starts
+                .insert(StructureKeys::Fortress, start.clone());
+            structures.references.insert(
+                StructureKeys::Fortress,
+                vec![Vector2::new(-3, 5), Vector2::new(-4, 5)],
+            );
+            structures
+                .references
+                .insert(StructureKeys::SwampHut, vec![Vector2::new(-1, -2)])
+        };
+
+        // Anvil round-trip
+        let anvil_bytes = chunk.to_bytes().expect("anvil serializes");
+        let from_anvil =
+            ChunkData::from_bytes(&anvil_bytes, Vector2::new(-3, 5)).expect("anvil deserializes");
+        let anvil_structures = from_anvil.structures.lock().unwrap().clone();
+        assert_eq!(
+            anvil_structures.starts.get(&StructureKeys::Fortress),
+            Some(&start)
+        );
+        assert_eq!(
+            anvil_structures.references.get(&StructureKeys::Fortress),
+            Some(&vec![Vector2::new(-4, 5), Vector2::new(-3, 5)])
+        );
+        assert_eq!(
+            anvil_structures.references.get(&StructureKeys::SwampHut),
+            Some(&vec![Vector2::new(-1, -2)])
+        );
+
+        // Pump round-trip
+        let pump_bytes = chunk.to_pump_bytes().expect("pump serializes");
+        let from_pump =
+            ChunkData::from_bytes(&pump_bytes, Vector2::new(-3, 5)).expect("pump deserializes");
+        let pump_structures = from_pump.structures.lock().unwrap().clone();
+        assert_eq!(pump_structures, anvil_structures);
+
+        // Persisted start converts directly into ChunkStructureBounds for spawn overrides
+        let bound =
+            ChunkStructureBounds::from_persisted_start(-3, 5, StructureKeys::Fortress, &start)
+                .expect("fortress has spawn_overrides and intersects chunk (-3, 5)");
+        assert_eq!(bound.structure, StructureKeys::Fortress);
+        assert_eq!(bound.bounding_box, fortress_piece);
+        assert_eq!(bound.pieces.as_ref(), &[fortress_piece]);
+
+        // Negative chunk coordinate packing round-trip
+        for pos in [
+            Vector2::new(0, 0),
+            Vector2::new(-1, -1),
+            Vector2::new(-12345, 67890),
+            Vector2::new(i32::MIN, i32::MAX),
+        ] {
+            let packed = ChunkStructures::pack_chunk_pos(pos);
+            assert_eq!(ChunkStructures::unpack_chunk_pos(packed), pos);
+        }
     }
 }

@@ -81,11 +81,223 @@ pub enum CompressionError {
 }
 
 /// Cached structure and piece bounding boxes for structures with `spawn_overrides` intersecting a chunk.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkStructureBounds {
     pub structure: pumpkin_data::structures::StructureKeys,
     pub bounding_box: pumpkin_util::math::block_box::BlockBox,
     pub pieces: Box<[pumpkin_util::math::block_box::BlockBox]>,
+}
+
+/// Persisted structure start bounding boxes stored in chunk NBT (`structures.starts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedStructureStart {
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub references: i32,
+    pub bounding_box: pumpkin_util::math::block_box::BlockBox,
+    pub pieces: Box<[pumpkin_util::math::block_box::BlockBox]>,
+}
+
+/// Persisted structure starts and chunk references for a chunk (`structures` root compound).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChunkStructures {
+    pub starts: FxHashMap<pumpkin_data::structures::StructureKeys, PersistedStructureStart>,
+    pub references: FxHashMap<
+        pumpkin_data::structures::StructureKeys,
+        Vec<pumpkin_util::math::vector2::Vector2<i32>>,
+    >,
+}
+
+impl ChunkStructures {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty() && self.references.is_empty()
+    }
+
+    /// Vanilla `ChunkPos.asLong(x, z)`: low 32 bits = X, high 32 bits = Z.
+    #[must_use]
+    pub const fn pack_chunk_pos(pos: pumpkin_util::math::vector2::Vector2<i32>) -> i64 {
+        ((pos.x as u32 as u64) | ((pos.y as u32 as u64) << 32)) as i64
+    }
+
+    /// Inverse of [`Self::pack_chunk_pos`].
+    #[must_use]
+    pub const fn unpack_chunk_pos(packed: i64) -> pumpkin_util::math::vector2::Vector2<i32> {
+        let bits = packed as u64;
+        pumpkin_util::math::vector2::Vector2::new(bits as u32 as i32, (bits >> 32) as u32 as i32)
+    }
+
+    #[must_use]
+    fn block_box_to_int_array(bb: pumpkin_util::math::block_box::BlockBox) -> Vec<i32> {
+        vec![bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z]
+    }
+
+    #[must_use]
+    const fn block_box_from_int_array(
+        arr: &[i32],
+    ) -> Option<pumpkin_util::math::block_box::BlockBox> {
+        if arr.len() < 6 {
+            return None;
+        }
+        Some(pumpkin_util::math::block_box::BlockBox::new(
+            arr[0], arr[1], arr[2], arr[3], arr[4], arr[5],
+        ))
+    }
+
+    #[must_use]
+    pub fn to_nbt(&self) -> NbtCompound {
+        use pumpkin_nbt::tag::NbtTag;
+
+        let mut root = NbtCompound::new();
+        let mut starts_comp = NbtCompound::new();
+        for (key, start) in &self.starts {
+            let id = format!("minecraft:{}", key.to_name());
+            let mut entry = NbtCompound::new();
+            entry.put_string("id", id.clone());
+            entry.put_int("ChunkX", start.chunk_x);
+            entry.put_int("ChunkZ", start.chunk_z);
+            entry.put_int("references", start.references);
+            entry.put(
+                "BB",
+                NbtTag::IntArray(Self::block_box_to_int_array(start.bounding_box)),
+            );
+            let children: Vec<NbtTag> = start
+                .pieces
+                .iter()
+                .map(|bb| {
+                    let mut child = NbtCompound::new();
+                    child.put("BB", NbtTag::IntArray(Self::block_box_to_int_array(*bb)));
+                    NbtTag::Compound(child)
+                })
+                .collect();
+            entry.put_list("Children", children);
+            starts_comp.put_compound(&id, entry);
+        }
+        root.put_compound("starts", starts_comp);
+
+        let mut refs_comp = NbtCompound::new();
+        for (key, chunks) in &self.references {
+            let id = format!("minecraft:{}", key.to_name());
+            let packed: Vec<i64> = chunks
+                .iter()
+                .map(|&pos| Self::pack_chunk_pos(pos))
+                .collect();
+            refs_comp.put(&id, NbtTag::LongArray(packed));
+        }
+        root.put_compound("References", refs_comp);
+
+        root
+    }
+
+    /// Merges our modelled `starts` and `References` into an existing `structures` compound
+    /// (preserving any unmodeled keys or extra child fields from imported vanilla worlds).
+    pub fn merge_into_nbt(&self, existing: &mut NbtCompound) {
+        use pumpkin_nbt::tag::NbtTag;
+
+        let generated = self.to_nbt();
+
+        let mut starts = existing.get_compound("starts").cloned().unwrap_or_default();
+        if let Some(gen_starts) = generated.get_compound("starts") {
+            for (k, v) in &gen_starts.child_tags {
+                starts.put(k, v.clone());
+            }
+        }
+        existing.put("starts", NbtTag::Compound(starts));
+
+        let mut refs = existing
+            .get_compound("References")
+            .cloned()
+            .unwrap_or_default();
+        if let Some(gen_refs) = generated.get_compound("References") {
+            for (k, v) in &gen_refs.child_tags {
+                refs.put(k, v.clone());
+            }
+        }
+        existing.put("References", NbtTag::Compound(refs));
+    }
+
+    #[must_use]
+    pub fn from_nbt(nbt: &NbtCompound) -> Self {
+        use pumpkin_data::structures::{Structure, StructureKeys, TerrainAdaptation};
+        use pumpkin_nbt::tag::NbtTag;
+        use pumpkin_util::math::block_box::BlockBox;
+
+        let mut starts = FxHashMap::default();
+        if let Some(starts_comp) = nbt.get_compound("starts") {
+            for (name, tag) in &starts_comp.child_tags {
+                let NbtTag::Compound(entry) = tag else {
+                    continue;
+                };
+                let key_name = entry.get_string("id").unwrap_or(name);
+                if key_name == "INVALID" {
+                    continue;
+                }
+                let Some(key) = StructureKeys::from_name(key_name) else {
+                    continue;
+                };
+                let chunk_x = entry.get_int("ChunkX").unwrap_or(0);
+                let chunk_z = entry.get_int("ChunkZ").unwrap_or(0);
+                let references = entry.get_int("references").unwrap_or(0);
+                let mut pieces = Vec::new();
+                if let Some(children) = entry.get_list("Children") {
+                    for child in children {
+                        if let NbtTag::Compound(child_comp) = child
+                            && let Some(bb_arr) = child_comp.get_int_array("BB")
+                            && let Some(bb) = Self::block_box_from_int_array(bb_arr)
+                        {
+                            pieces.push(bb);
+                        }
+                    }
+                }
+                let bounding_box = entry
+                    .get_int_array("BB")
+                    .and_then(Self::block_box_from_int_array)
+                    .or_else(|| {
+                        let raw = BlockBox::encompass_all(pieces.iter().copied())?;
+                        if Structure::get(&key).terrain_adaptation == TerrainAdaptation::None {
+                            Some(raw)
+                        } else {
+                            Some(raw.expand(12, 12, 12))
+                        }
+                    })
+                    .unwrap_or_else(|| BlockBox::new(0, 0, 0, 0, 0, 0));
+                if !pieces.is_empty() || entry.get_int_array("BB").is_some() {
+                    starts.insert(
+                        key,
+                        PersistedStructureStart {
+                            chunk_x,
+                            chunk_z,
+                            references,
+                            bounding_box,
+                            pieces: pieces.into_boxed_slice(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut references = FxHashMap::default();
+        if let Some(refs_comp) = nbt.get_compound("References") {
+            for (name, tag) in &refs_comp.child_tags {
+                let Some(key) = StructureKeys::from_name(name) else {
+                    continue;
+                };
+                if let NbtTag::LongArray(arr) = tag
+                    && !arr.is_empty()
+                {
+                    let mut chunks: Vec<pumpkin_util::math::vector2::Vector2<i32>> = arr
+                        .iter()
+                        .map(|&packed| Self::unpack_chunk_pos(packed))
+                        .collect();
+                    chunks.sort_unstable_by_key(|pos| (pos.x, pos.y));
+                    chunks.dedup();
+                    references.insert(key, chunks);
+                }
+            }
+        }
+
+        Self { starts, references }
+    }
 }
 
 impl ChunkStructureBounds {
@@ -150,6 +362,43 @@ impl ChunkStructureBounds {
         }
         result.into_boxed_slice()
     }
+
+    #[must_use]
+    pub fn from_persisted_start(
+        chunk_x: i32,
+        chunk_z: i32,
+        structure: pumpkin_data::structures::StructureKeys,
+        start: &PersistedStructureStart,
+    ) -> Option<Self> {
+        if pumpkin_data::structures::Structure::get(&structure)
+            .spawn_overrides
+            .is_empty()
+            || start.pieces.is_empty()
+        {
+            return None;
+        }
+        let start_x = crate::generation::positions::chunk_pos::start_block_x(chunk_x);
+        let start_z = crate::generation::positions::chunk_pos::start_block_z(chunk_z);
+        let end_x = start_x + 15;
+        let end_z = start_z + 15;
+        let bb = start.bounding_box;
+        if bb.max.x < start_x || bb.min.x > end_x || bb.max.z < start_z || bb.min.z > end_z {
+            return None;
+        }
+        let pieces: Box<[pumpkin_util::math::block_box::BlockBox]> = start
+            .pieces
+            .iter()
+            .copied()
+            .filter(|b| {
+                b.max.x >= start_x && b.min.x <= end_x && b.max.z >= start_z && b.min.z <= end_z
+            })
+            .collect();
+        Some(Self {
+            structure,
+            bounding_box: bb,
+            pieces,
+        })
+    }
 }
 
 pub type StructureSpawnCache = arc_swap::ArcSwapOption<StructureSpawnBounds>;
@@ -185,6 +434,7 @@ pub struct ChunkData {
     /// `carving_mask` and others; writing the chunk back without them loses
     /// map data that nothing here can regenerate.
     pub preserved_tags: std::sync::Mutex<NbtCompound>,
+    pub structures: std::sync::Mutex<ChunkStructures>,
     pub structure_spawn_bounds: StructureSpawnCache,
 }
 
@@ -899,6 +1149,7 @@ impl ChunkData {
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
             sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
             preserved_tags: std::sync::Mutex::new(NbtCompound::new()),
+            structures: std::sync::Mutex::new(ChunkStructures::default()),
             structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
         }
     }

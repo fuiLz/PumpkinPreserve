@@ -1088,6 +1088,7 @@ impl Level {
         if self.loaded_chunks.insert(pos, chunk).is_none() {
             self.loaded_chunk_changes
                 .push(LoadedChunkChange::Loaded(pos));
+            self.light_engine.on_chunk_loaded(pos);
         }
     }
 
@@ -1570,6 +1571,71 @@ impl Level {
         self.try_get_biome(position).unwrap_or(&Biome::THE_VOID)
     }
 
+    fn resolve_persisted_structure_spawn_bounds(
+        &self,
+        chunk: &ChunkData,
+        chunk_pos: Vector2<i32>,
+    ) -> (Vec<crate::chunk::ChunkStructureBounds>, bool, bool) {
+        let structures = chunk
+            .structures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_persisted = !structures.is_empty();
+        let mut result: Vec<crate::chunk::ChunkStructureBounds> = Vec::new();
+        let mut missing_reference = false;
+        for (&key, start) in &structures.starts {
+            if let Some(bound) = crate::chunk::ChunkStructureBounds::from_persisted_start(
+                chunk.x, chunk.z, key, start,
+            ) && !result.iter().any(|existing| {
+                existing.structure == bound.structure && existing.bounding_box == bound.bounding_box
+            }) {
+                result.push(bound);
+            }
+        }
+        let refs_to_check: Vec<(pumpkin_data::structures::StructureKeys, Vec<Vector2<i32>>)> =
+            structures
+                .references
+                .iter()
+                .filter(|(key, _)| {
+                    !pumpkin_data::structures::Structure::get(key)
+                        .spawn_overrides
+                        .is_empty()
+                })
+                .map(|(&key, positions)| (key, positions.clone()))
+                .collect();
+        drop(structures);
+
+        for (key, positions) in refs_to_check {
+            for ref_pos in positions {
+                if ref_pos == chunk_pos {
+                    continue;
+                }
+                let Some(ref_chunk) = self.loaded_chunks.get(&ref_pos).map(|c| c.value().clone())
+                else {
+                    missing_reference = true;
+                    continue;
+                };
+                let ref_structures = ref_chunk
+                    .structures
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(start) = ref_structures.starts.get(&key) {
+                    if let Some(bound) = crate::chunk::ChunkStructureBounds::from_persisted_start(
+                        chunk.x, chunk.z, key, start,
+                    ) && !result.iter().any(|existing| {
+                        existing.structure == bound.structure
+                            && existing.bounding_box == bound.bounding_box
+                    }) {
+                        result.push(bound);
+                    }
+                } else {
+                    missing_reference = true;
+                }
+            }
+        }
+        (result, missing_reference, has_persisted)
+    }
+
     pub fn with_structure_spawn_bounds<R>(
         &self,
         position: &BlockPos,
@@ -1586,6 +1652,20 @@ impl Level {
         {
             return Some(f(&cached.bounds));
         }
+
+        // First try resolving from persisted chunk `structures` (starts + loaded references).
+        let (persisted_bounds, missing_reference, has_persisted) =
+            self.resolve_persisted_structure_spawn_bounds(&chunk, chunk_pos);
+
+        if has_persisted && !missing_reference {
+            let cached = Arc::new(crate::chunk::StructureSpawnBounds {
+                source: None,
+                bounds: persisted_bounds.into_boxed_slice(),
+            });
+            chunk.structure_spawn_bounds.store(Some(cached.clone()));
+            return Some(f(&cached.bounds));
+        }
+
         let mut failed = false;
         let bounds = world_gen
             .with_structure_context(|ctx| {
@@ -1606,15 +1686,15 @@ impl Level {
                 crate::chunk::ChunkStructureBounds::from_collectors(
                     chunk.x,
                     chunk.z,
-                    references.iter().map(|(k, col)| (*k, col.as_ref())),
+                    references.iter().map(|(k, _, col)| (*k, col.as_ref())),
                 )
             })
-            .unwrap_or_else(|| Box::new([]));
+            .unwrap_or_else(|| persisted_bounds.into_boxed_slice());
         let cached = Arc::new(crate::chunk::StructureSpawnBounds {
             source: Some(Arc::downgrade(&world_gen)),
             bounds,
         });
-        if !failed {
+        if !failed && !missing_reference {
             chunk.structure_spawn_bounds.store(Some(cached.clone()));
         }
         Some(f(&cached.bounds))

@@ -1,6 +1,6 @@
 //! Sky light. Vanilla `SkyLightEngine`, plus the cut-height shortcut for the open-sky test.
 
-use super::{DynamicLightEngine, Increase};
+use super::{Decrease, DynamicLightEngine, Increase};
 use crate::chunk::ChunkHeightmapType;
 use crate::chunk::palette::BlockPalette;
 use crate::lighting::chunk_access::ChunkCursor;
@@ -170,7 +170,23 @@ impl DynamicLightEngine {
     }
 
     pub fn queue_sky_light_decrease(&self, pos: BlockPos, level: u8) {
-        self.sky_decrease.push((pos, level));
+        self.sky_decrease.push((
+            pos,
+            Decrease {
+                level,
+                from_empty_shape: false,
+            },
+        ));
+    }
+
+    fn queue_sky_light_decrease_from_changed(&self, pos: BlockPos, level: u8) {
+        self.sky_decrease.push((
+            pos,
+            Decrease {
+                level,
+                from_empty_shape: true,
+            },
+        ));
     }
 
     /// Spreads the light already stored at `pos`.
@@ -193,7 +209,7 @@ impl DynamicLightEngine {
         let Some((light_level, from_id)) = Self::increase_source(cursor, pos, entry, false) else {
             return;
         };
-        Self::for_each_neighbor(cursor, pos, |chunk, cell, neighbor_pos, dir| {
+        self.for_each_neighbor(cursor, pos, |chunk, cell, neighbor_pos, dir| {
             if let Some(new_light) =
                 ChunkCursor::raise_light::<SkyLightProvider>(chunk, cell, from_id, dir, light_level)
                 && new_light > 0
@@ -207,14 +223,20 @@ impl DynamicLightEngine {
         &self,
         cursor: &mut ChunkCursor,
         pos: &BlockPos,
-        removed_light: u8,
+        entry: Decrease,
     ) {
-        Self::for_each_neighbor(cursor, pos, |chunk, cell, neighbor_pos, dir| {
+        let removed_light = entry.level;
+        let from_state_id = if entry.from_empty_shape {
+            BlockStateId::AIR
+        } else {
+            cursor.block_state(pos).id
+        };
+        self.for_each_neighbor(cursor, pos, |chunk, cell, neighbor_pos, dir| {
             let lowered = ChunkCursor::lower_light::<SkyLightProvider, _>(
                 chunk,
                 cell,
                 |neighbor_light, state_id| {
-                    if occlusion::face_occludes(state_id, dir.opposite()) {
+                    if occlusion::shape_occludes(from_state_id, state_id, dir) {
                         return (None, neighbor_light);
                     }
                     // What the removed source would have given this neighbour
@@ -300,7 +322,7 @@ impl DynamicLightEngine {
         if expected_light < current_light {
             // Light decreased
             cursor.set_sky_light(&pos, expected_light);
-            self.queue_sky_light_decrease(pos, current_light);
+            self.queue_sky_light_decrease_from_changed(pos, current_light);
         } else if expected_light > current_light {
             // Light increased
             cursor.set_sky_light(&pos, expected_light);
@@ -310,7 +332,7 @@ impl DynamicLightEngine {
         if expected_light == current_light && expected_light > 0 {
             // An occluding face can cut off light this cell used to pass on
             if occlusion::has_occluding_face(state.id) {
-                self.queue_sky_light_decrease(pos, current_light);
+                self.queue_sky_light_decrease_from_changed(pos, current_light);
             }
             self.queue_sky_light_increase(pos, expected_light);
         }

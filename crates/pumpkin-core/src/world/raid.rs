@@ -10,8 +10,10 @@ use pumpkin_data::potion::Effect;
 use pumpkin_data::sound::Sound;
 use pumpkin_util::difficulty::Difficulty;
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
+use pumpkin_world::chunk::ChunkHeightmapType;
 use pumpkin_world::world_info::data_files::{RaidSaveEntry, RaidsData};
 
 use crate::entity::EntityBase;
@@ -556,7 +558,7 @@ impl Raid {
     }
 
     #[must_use]
-    pub fn find_random_spawn_pos(&self, max_tries: usize) -> Option<BlockPos> {
+    pub fn find_random_spawn_pos(&self, world: &Arc<World>, max_tries: usize) -> Option<BlockPos> {
         let seconds_remaining = self.raid_cooldown_ticks / 20;
         let how_far = 0.22 * (seconds_remaining as f32) - 0.24;
         let start_angle = rand::random::<f32>() * std::f32::consts::PI * 2.0;
@@ -569,12 +571,40 @@ impl Raid {
             let spawn_z = self.center.0.z
                 + ((angle.sin() * 32.0 * how_far) as i32)
                 + (rand::random::<i32>().rem_euclid(3)) * (how_far as i32);
-            let spawn_y = self.center.0.y;
 
-            if (spawn_y - self.center.0.y).abs() <= 96 {
-                let spawn_pos = BlockPos(Vector3::new(spawn_x, spawn_y, spawn_z));
-                return Some(spawn_pos);
+            let chunk_pos = Vector2::new(spawn_x >> 4, spawn_z >> 4);
+            if !world.level.is_chunk_loaded(&chunk_pos) {
+                continue;
             }
+
+            let spawn_y = world.get_heightmap_height(
+                ChunkHeightmapType::MotionBlockingNoLeaves,
+                spawn_x,
+                spawn_z,
+            ) + 1;
+            if spawn_y <= world.min_y || (spawn_y - self.center.0.y).abs() > 96 {
+                continue;
+            }
+
+            let spawn_pos = BlockPos(Vector3::new(spawn_x, spawn_y, spawn_z));
+            if !crate::world::spawner::natural_spawner::is_spawn_position_ok(
+                world,
+                &spawn_pos,
+                &EntityType::RAVAGER,
+            ) {
+                continue;
+            }
+
+            let spawn_bb = EntityType::RAVAGER.get_spawn_bounding_box(
+                f64::from(spawn_x) + 0.5,
+                f64::from(spawn_y),
+                f64::from(spawn_z) + 0.5,
+            );
+            if !world.is_space_empty(spawn_bb) {
+                continue;
+            }
+
+            return Some(spawn_pos);
         }
         None
     }
@@ -778,7 +808,7 @@ impl Raid {
                     }
                 } else {
                     if self.wave_spawn_pos.is_none() && self.raid_cooldown_ticks % 5 == 0 {
-                        self.wave_spawn_pos = self.find_random_spawn_pos(8);
+                        self.wave_spawn_pos = self.find_random_spawn_pos(world, 8);
                     }
 
                     if self.raid_cooldown_ticks == 300 || self.raid_cooldown_ticks % 20 == 0 {
@@ -809,7 +839,7 @@ impl Raid {
             while self.should_spawn_group() {
                 let spawn_pos = self
                     .wave_spawn_pos
-                    .or_else(|| self.find_random_spawn_pos(20))
+                    .or_else(|| self.find_random_spawn_pos(world, 20))
                     .unwrap_or(self.center);
 
                 self.started = true;
@@ -1017,5 +1047,59 @@ impl Raids {
                 raid.remove_all_players(world);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pumpkin_data::Block;
+    use pumpkin_world::chunk::ChunkData;
+    use tempfile::TempDir;
+
+    fn load_flat_chunk(world: &Arc<World>, cx: i32, cz: i32, floor_y: i32, block: &'static Block) {
+        let chunk = ChunkData::empty(cx, cz);
+        let mut updates = Vec::new();
+        for x in 0..16usize {
+            for z in 0..16usize {
+                updates.push((x, floor_y, z, block.default_state.id));
+            }
+        }
+        chunk.set_blocks_batch(updates);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(cx, cz), Arc::new(chunk));
+    }
+
+    #[tokio::test]
+    async fn find_random_spawn_pos_requires_loaded_chunk_heightmap_and_valid_space() {
+        let dir = TempDir::new().expect("temp dir");
+        let world = crate::entity::ai::test_support::world(&dir);
+        let mut raid = Raid::new(1, BlockPos::new(8, 100, 8), Difficulty::Normal);
+        // Set cooldown so `how_far` is ~0.2 and spawns stay close to center (within chunk (0, 0) and neighbors).
+        raid.raid_cooldown_ticks = 40;
+
+        // 1. Unloaded chunks -> must never return a spawn pos.
+        assert_eq!(raid.find_random_spawn_pos(&world, 16), None);
+
+        // 2. Loaded chunks with water surface -> invalid spawn floor, must return None.
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                load_flat_chunk(&world, cx, cz, 64, &Block::WATER);
+            }
+        }
+        assert_eq!(raid.find_random_spawn_pos(&world, 16), None);
+
+        // 3. Loaded chunks with solid stone floor at y = 64 -> must return y = 65 (not center.y = 100).
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                load_flat_chunk(&world, cx, cz, 64, &Block::STONE);
+            }
+        }
+        let pos = raid
+            .find_random_spawn_pos(&world, 16)
+            .expect("solid loaded terrain should yield a valid raid spawn pos");
+        assert_eq!(pos.0.y, 65, "spawn Y must come from heightmap + 1");
     }
 }

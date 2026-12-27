@@ -534,3 +534,90 @@ async fn broken_emitter_does_not_restore_phantom_light_from_queued_emission() {
 
     assert_eq!(engine.get_block_light_level(&level, &pos), Some(0));
 }
+
+#[tokio::test]
+async fn block_light_decrease_respects_two_face_shape_occlusion() {
+    use crate::lighting::occlusion::{face_occludes, shape_occludes};
+    use pumpkin_data::BlockDirection;
+
+    let (level, _dir) = level_with(&[(0, 0)]);
+    let chunk = level
+        .loaded_chunks
+        .get(&Vector2::new(0, 0))
+        .expect("loaded")
+        .clone();
+    let engine = DynamicLightEngine::new();
+
+    let bottom_slab = Block::STONE_SLAB
+        .with_property(
+            Block::STONE_SLAB.default_state.id,
+            Property::SlabType(SlabType::Bottom),
+        )
+        .expect("bottom slab");
+    let top_slab = Block::STONE_SLAB
+        .with_property(
+            Block::STONE_SLAB.default_state.id,
+            Property::SlabType(SlabType::Top),
+        )
+        .expect("top slab");
+    assert!(
+        !face_occludes(bottom_slab, BlockDirection::East)
+            && !face_occludes(top_slab, BlockDirection::West)
+            && shape_occludes(bottom_slab, top_slab, BlockDirection::East),
+        "bottom + top slabs should occlude horizontally only via combined two-face shape"
+    );
+
+    let left = BlockPos::new(5, SURFACE + 2, 5);
+    let right = BlockPos::new(6, SURFACE + 2, 5);
+    chunk.set_block_absolute_y(5, left.0.y, 5, bottom_slab);
+    chunk.set_block_absolute_y(6, right.0.y, 5, top_slab);
+
+    engine
+        .set_block_light_level(&level, &left, 0)
+        .expect("set left");
+    engine
+        .set_block_light_level(&level, &right, 9)
+        .expect("set right");
+    engine.queue_block_light_decrease(left, 10);
+    settle(&engine, &level);
+
+    assert_eq!(
+        engine.get_block_light_level(&level, &right),
+        Some(9),
+        "decrease must not cross two partial faces whose union occludes the boundary"
+    );
+}
+
+#[tokio::test]
+async fn cross_unloaded_neighbor_light_requeues_when_neighbor_loads() {
+    let (level, _dir) = level_with(&[(0, 0)]);
+    let chunk0 = level
+        .loaded_chunks
+        .get(&Vector2::new(0, 0))
+        .expect("loaded")
+        .clone();
+    let border_pos = BlockPos::new(15, SURFACE + 2, 8);
+    let neighbor_pos = BlockPos::new(16, SURFACE + 2, 8);
+
+    chunk0.set_block_absolute_y(15, border_pos.0.y, 8, Block::GLOWSTONE.default_state.id);
+    level.light_engine.update_lighting_at(border_pos);
+    settle(&level.light_engine, &level);
+    assert_eq!(
+        level
+            .light_engine
+            .get_block_light_level(&level, &border_pos),
+        Some(15)
+    );
+
+    // Load the neighbor chunk after light propagation already hit the unloaded border.
+    level.insert_loaded_chunk(Vector2::new(1, 0), flat_chunk(1, 0));
+    settle(&level.light_engine, &level);
+
+    assert_eq!(
+        level
+            .light_engine
+            .get_block_light_level(&level, &neighbor_pos),
+        Some(14),
+        "light across an unloaded border must propagate once the neighbor chunk loads"
+    );
+}

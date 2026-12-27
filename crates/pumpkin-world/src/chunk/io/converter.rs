@@ -742,6 +742,7 @@ mod tests {
             custom_data: Mutex::new(NbtCompound::default()),
             sky_light_height_cache: AtomicU32::new(0),
             preserved_tags: Mutex::new(NbtCompound::default()),
+            structures: Mutex::new(crate::chunk::ChunkStructures::default()),
             structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
         };
         chunk.set_custom_data("test_ns", "flag", NbtTag::Int(99));

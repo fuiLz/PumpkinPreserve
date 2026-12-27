@@ -288,7 +288,25 @@ impl BlockBehaviour for BrittleIceBlock {
         {
             if slightly_melt(args.world, args.block, args.state.id, args.position) {
                 propagate_melting(args.world, args.block, args.position);
+            } else {
+                args.world.schedule_block_tick(
+                    args.block,
+                    *args.position,
+                    tick_delay(args.block),
+                    TickPriority::Normal,
+                );
             }
+        }
+    }
+
+    fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
+        let (block, state_id) = args.world.get_block_and_state_id(args.position);
+        if block != args.block {
+            return;
+        }
+        if slightly_melt(args.world, args.block, state_id, args.position) {
+            propagate_melting(args.world, args.block, args.position);
+        } else {
             args.world.schedule_block_tick(
                 args.block,
                 *args.position,
@@ -300,5 +318,89 @@ impl BlockBehaviour for BrittleIceBlock {
 
     fn broken(&self, args: BrokenArgs<'_>) {
         player_destroy(&args);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pumpkin_util::math::vector2::Vector2;
+    use pumpkin_world::chunk::ChunkData;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn brittle_ice_scheduled_tick_ages_shatters_and_propagates_with_24_tick_delay() {
+        let dir = TempDir::new().expect("temp dir");
+        let world = crate::entity::ai::test_support::world(&dir);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+
+        let center = BlockPos::new(4, 64, 4);
+        let neighbor = BlockPos::new(5, 64, 4);
+        world.set_block_state(
+            &center,
+            Block::BRITTLE_ICE.default_state.id,
+            BlockFlags::empty(),
+        );
+        world.set_block_state(
+            &neighbor,
+            Block::BRITTLE_ICE.default_state.id,
+            BlockFlags::empty(),
+        );
+
+        let behaviour = BrittleIceBlock;
+        let run_tick = |pos: BlockPos| {
+            behaviour.on_scheduled_tick(OnScheduledTickArgs {
+                world: &world,
+                block: &Block::BRITTLE_ICE,
+                position: &pos,
+                state_id: world.get_block_state_id(&pos),
+            });
+        };
+
+        // Tick 1: age 0 -> 1, reschedules for 24 ticks
+        run_tick(center);
+        assert_eq!(
+            NetherWartLikeProperties::from_state_id(world.get_block_state_id(&center)).age,
+            1
+        );
+        assert!(world.is_block_tick_scheduled(&center, &Block::BRITTLE_ICE));
+        let chunk = world
+            .level
+            .loaded_chunks
+            .get(&Vector2::new(0, 0))
+            .expect("chunk loaded");
+        let scheduled = chunk.block_ticks.to_vec();
+        assert!(
+            scheduled
+                .iter()
+                .any(|t| t.position == center && t.delay == i32::from(BRITTLE_ICE_TICK_DELAY)),
+            "brittle ice must reschedule with 24-tick delay"
+        );
+        drop(chunk);
+
+        // Tick 2: age 1 -> 2
+        run_tick(center);
+        assert_eq!(
+            NetherWartLikeProperties::from_state_id(world.get_block_state_id(&center)).age,
+            2
+        );
+        // Tick 3: age 2 -> 3
+        run_tick(center);
+        assert_eq!(
+            NetherWartLikeProperties::from_state_id(world.get_block_state_id(&center)).age,
+            3
+        );
+        // Tick 4: age 3 -> shatters to air and propagates crack + 24-tick schedule to neighbor
+        run_tick(center);
+        assert_eq!(world.get_block(&center), &Block::AIR);
+        assert_eq!(world.get_block(&neighbor), &Block::BRITTLE_ICE);
+        assert_eq!(
+            NetherWartLikeProperties::from_state_id(world.get_block_state_id(&neighbor)).age,
+            1
+        );
+        assert!(world.is_block_tick_scheduled(&neighbor, &Block::BRITTLE_ICE));
     }
 }

@@ -8,7 +8,8 @@ use pumpkin_config::lighting::LightingEngineConfig;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::BlockStateId;
 use pumpkin_util::math::position::BlockPos;
-use rustc_hash::{FxBuildHasher, FxHashSet};
+use pumpkin_util::math::vector2::Vector2;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::sync::{Arc, Mutex};
 
 mod block;
@@ -24,6 +25,9 @@ const LIGHT_UPDATES_PER_PASS: i32 = 16_384;
 /// Vanilla `LightEngine.MIN_QUEUE_SIZE`, what `blockNodesToCheck` trims back to.
 const SEEN_RETAINED_CAPACITY: usize = 512;
 
+/// Cap on how many unloaded neighbor chunks we retain deferred border re-checks for.
+const MAX_PENDING_UNLOADED_CHUNKS: usize = 256;
+
 /// A queued increase. Vanilla `LightEngine.QueueEntry` without the direction bits.
 #[derive(Clone, Copy)]
 struct Increase {
@@ -33,16 +37,28 @@ struct Increase {
     from_emission: bool,
 }
 
+/// A queued decrease. Mirrors vanilla `LightEngine.QueueEntry.FLAG_FROM_EMPTY_SHAPE`.
+#[derive(Clone, Copy)]
+struct Decrease {
+    level: u8,
+    /// Set on the initial hop from a changed block (`checkNode`) so a newly placed occluder
+    /// does not block its own decrease from reaching cells it just cut off.
+    from_empty_shape: bool,
+}
+
 /// One propagation step for a popped queue entry.
 type Propagate<T> = fn(&DynamicLightEngine, &mut ChunkCursor, &BlockPos, T);
 
 pub struct DynamicLightEngine {
-    block_decrease: SegQueue<(BlockPos, u8)>,
+    block_decrease: SegQueue<(BlockPos, Decrease)>,
     block_increase: SegQueue<(BlockPos, Increase)>,
-    sky_decrease: SegQueue<(BlockPos, u8)>,
+    sky_decrease: SegQueue<(BlockPos, Decrease)>,
     sky_increase: SegQueue<(BlockPos, Increase)>,
     /// Positions whose light has to be re-derived. Vanilla `LightEngine.blockNodesToCheck`
     nodes_to_check: SegQueue<BlockPos>,
+    /// Border positions inside chunks that were unloaded when a light propagation tried to
+    /// cross into them. Re-queued into `nodes_to_check` once the target chunk loads.
+    pending_unloaded_neighbors: Mutex<FxHashMap<Vector2<i32>, FxHashSet<BlockPos>>>,
     /// Serialises the flood, and only the flood: two concurrent [`Self::drain_queued`]
     /// would ping-pong between the decrease and the increase loop and never settle.
     /// Holds [`Self::check_pending_nodes`]' set of seen positions, kept between drains so a
@@ -59,6 +75,7 @@ impl DynamicLightEngine {
             sky_decrease: SegQueue::new(),
             sky_increase: SegQueue::new(),
             nodes_to_check: SegQueue::new(),
+            pending_unloaded_neighbors: Mutex::new(FxHashMap::with_hasher(FxBuildHasher)),
             propagate_lock: Mutex::new(FxHashSet::with_hasher(FxBuildHasher)),
         }
     }
@@ -75,6 +92,31 @@ impl DynamicLightEngine {
     /// (see [`Self::propagate_lock`]). Flood is [`Self::drain_queued`].
     pub fn update_lighting_at(&self, pos: BlockPos) {
         self.nodes_to_check.push(pos);
+    }
+
+    /// Re-queues any cross-border light updates that hit `chunk_pos` while it was unloaded.
+    pub fn on_chunk_loaded(&self, chunk_pos: Vector2<i32>) {
+        let pending = self
+            .pending_unloaded_neighbors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&chunk_pos);
+        if let Some(positions) = pending {
+            for pos in positions {
+                self.nodes_to_check.push(pos);
+            }
+        }
+    }
+
+    fn record_unloaded_neighbor(&self, chunk_pos: Vector2<i32>, pos: BlockPos) {
+        let mut pending = self
+            .pending_unloaded_neighbors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.len() >= MAX_PENDING_UNLOADED_CHUNKS && !pending.contains_key(&chunk_pos) {
+            return;
+        }
+        pending.entry(chunk_pos).or_default().insert(pos);
     }
 
     /// Re-derives the light at every position queued since the last drain, each one once.
@@ -189,20 +231,25 @@ impl DynamicLightEngine {
 
     /// Runs `visit` for the six neighbours of `pos` that sit in a loaded chunk.
     ///
-    /// Offset, resolve and skip stood in all four propagation loops. Vanilla treats a
-    /// missing chunk as `Blocks.BEDROCK` (opaque); skipping it here means a write that
-    /// cannot land never re-queues, stay bright or dark until the neighbour loads.
+    /// When a neighbour sits in an unloaded chunk, record it so that once that chunk loads
+    /// [`Self::on_chunk_loaded`] re-queues it for light recomputation.
     fn for_each_neighbor(
+        &self,
         cursor: &mut ChunkCursor,
         pos: &BlockPos,
         mut visit: impl FnMut(&ChunkData, VerticalInChunk, BlockPos, BlockDirection),
     ) {
+        let source_chunk = pos.chunk_position();
         for dir in BlockDirection::all() {
             let neighbor_pos = pos.offset(dir.to_offset());
-            let Some((chunk, cell)) = cursor.resolve(&neighbor_pos) else {
-                continue;
-            };
-            visit(chunk, cell, neighbor_pos, dir);
+            if let Some((chunk, cell)) = cursor.resolve(&neighbor_pos) {
+                visit(chunk, cell, neighbor_pos, dir);
+            } else {
+                let neighbor_chunk = neighbor_pos.chunk_position();
+                if neighbor_chunk != source_chunk && cursor.chunk_at(neighbor_chunk).is_none() {
+                    self.record_unloaded_neighbor(neighbor_chunk, neighbor_pos);
+                }
+            }
         }
     }
 
