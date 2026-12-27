@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crossbeam::atomic::AtomicCell;
 
@@ -24,6 +24,7 @@ use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::bedrock::client::set_actor_data::{
     MetadataValue, SyncedActorDataList, entity_data_flag, entity_data_key,
 };
+use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::Metadata;
 use pumpkin_util::GameMode;
 use pumpkin_util::math::boundingbox::BoundingBox;
@@ -46,6 +47,14 @@ const IN_AIR_FRICTION: f32 = 0.9;
 const DEFAULT_FRICTION: f32 = 0.05;
 const UNDER_WATER_BUOYANCY: f32 = 0.01;
 const UNDER_FLOWING_WATER_FALL: f64 = -7.0e-4;
+const PADDLE_FORWARD_ACCELERATION: f32 = 0.04;
+const PADDLE_TURN_ACCELERATION: f32 = 0.005;
+const PADDLE_TURN_DELTA_ROTATION: f32 = 1.0;
+const BUBBLE_COLUMN_SHAKE_TICKS: i32 = 60;
+const BUBBLE_COLUMN_DOWN_ACCELERATION: f64 = -0.03;
+const BUBBLE_COLUMN_DOWN_MAX_SPEED: f64 = -0.7;
+const BUBBLE_COLUMN_UP_ACCELERATION: f64 = 0.06;
+const BUBBLE_COLUMN_UP_MAX_SPEED: f64 = 0.6;
 const BEDROCK_BOAT_Y_OFFSET: f64 = 0.375;
 /// Bedrock buoyancy JSON required when `IS_BUOYANT` is set so boats float without client waves.
 const BEDROCK_BUOYANCY_DATA: &str = r#"{"apply_gravity":true,"base_buoyancy":1.0,"big_wave_probability":0.02999999932944775,"big_wave_speed":10.0,"drag_down_on_buoyancy_removed":0.0,"liquid_blocks":["minecraft:water","minecraft:flowing_water"],"simulate_waves":false}"#;
@@ -85,6 +94,10 @@ pub struct BoatEntity {
     land_friction: AtomicCell<f32>,
     /// Vanilla `lastYd`: the vertical speed at the last fall check.
     last_yd: AtomicCell<f64>,
+    delta_rotation: AtomicCell<f32>,
+    bubble_time: AtomicI32,
+    is_above_bubble_column: AtomicBool,
+    bubble_column_direction_is_down: AtomicBool,
     left_paddle_moving: AtomicBool,
     right_paddle_moving: AtomicBool,
     inventory: Option<Arc<MinecartInventory>>,
@@ -105,6 +118,10 @@ impl BoatEntity {
             water_level: AtomicCell::new(0.0),
             land_friction: AtomicCell::new(0.0),
             last_yd: AtomicCell::new(0.0),
+            delta_rotation: AtomicCell::new(0.0),
+            bubble_time: AtomicI32::new(0),
+            is_above_bubble_column: AtomicBool::new(false),
+            bubble_column_direction_is_down: AtomicBool::new(false),
             left_paddle_moving: AtomicBool::new(false),
             right_paddle_moving: AtomicBool::new(false),
             inventory,
@@ -393,6 +410,8 @@ impl BoatEntity {
             None => DEFAULT_FRICTION,
         };
 
+        self.delta_rotation
+            .store(self.delta_rotation.load() * inv_friction);
         let inv_friction = f64::from(inv_friction);
         let velocity = entity.velocity.load();
         let mut velocity = Vector3::new(
@@ -404,6 +423,89 @@ impl BoatEntity {
             velocity.y = buoyancy.mul_add(self.get_gravity() / 0.65, velocity.y) * 0.75;
         }
         entity.velocity.store(velocity);
+    }
+
+    fn set_bubble_time(&self, time: i32) {
+        self.bubble_time.store(time, Ordering::Relaxed);
+        self.vehicle.entity.send_meta_data(
+            &[Metadata::new(
+                pumpkin_data::tracked_data::boat::DATA_ID_BUBBLE_TIME,
+                VarInt(time),
+            )],
+            None,
+        );
+    }
+
+    fn tick_bubble_column(&self) {
+        let entity = &self.vehicle.entity;
+        let bubble_time = self.bubble_time.load(Ordering::Relaxed);
+        if self.is_above_bubble_column.swap(false, Ordering::Relaxed) {
+            if bubble_time > 0 {
+                let next_time = bubble_time - 1;
+                self.set_bubble_time(next_time);
+                if next_time == 0 {
+                    let drag_down = self.bubble_column_direction_is_down.load(Ordering::Relaxed);
+                    let mut velocity = entity.velocity.load();
+                    if drag_down {
+                        let passengers: Vec<i32> = entity
+                            .passengers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .iter()
+                            .map(|passenger| passenger.get_entity().entity_id)
+                            .collect();
+                        for passenger in passengers {
+                            entity.remove_passenger(passenger);
+                        }
+                        velocity.y = (velocity.y + BUBBLE_COLUMN_DOWN_ACCELERATION)
+                            .max(BUBBLE_COLUMN_DOWN_MAX_SPEED);
+                    } else {
+                        velocity.y = (velocity.y + BUBBLE_COLUMN_UP_ACCELERATION)
+                            .min(BUBBLE_COLUMN_UP_MAX_SPEED);
+                    }
+                    entity.velocity.store(velocity);
+                    entity.velocity_dirty.store(true, Ordering::Relaxed);
+                }
+            }
+        } else if bubble_time > 0 {
+            self.set_bubble_time(0);
+        }
+    }
+
+    /// Server-side paddle propulsion matching vanilla `AbstractBoat.controlBoat`.
+    fn control_boat(&self) {
+        let left = self.left_paddle_moving.load(Ordering::Relaxed);
+        let right = self.right_paddle_moving.load(Ordering::Relaxed);
+        if !left && !right {
+            return;
+        }
+
+        let entity = &self.vehicle.entity;
+        let mut delta_rot = self.delta_rotation.load();
+        let mut acceleration = 0.0f32;
+
+        if left && right {
+            acceleration += PADDLE_FORWARD_ACCELERATION;
+        } else if left {
+            delta_rot += PADDLE_TURN_DELTA_ROTATION;
+            acceleration += PADDLE_TURN_ACCELERATION;
+        } else if right {
+            delta_rot -= PADDLE_TURN_DELTA_ROTATION;
+            acceleration += PADDLE_TURN_ACCELERATION;
+        }
+
+        self.delta_rotation.store(delta_rot);
+        let new_yaw = entity.yaw.load() + delta_rot;
+        entity.set_rotation(new_yaw, entity.pitch.load());
+
+        let yaw_rad = new_yaw.to_radians();
+        let velocity = entity.velocity.load();
+        entity.velocity.store(Vector3::new(
+            velocity.x + f64::from((-yaw_rad).sin() * acceleration),
+            velocity.y,
+            velocity.z + f64::from(yaw_rad.cos() * acceleration),
+        ));
+        entity.velocity_dirty.store(true, Ordering::Relaxed);
     }
 
     pub fn set_paddles(&self, left: bool, right: bool) {
@@ -542,9 +644,10 @@ impl EntityBase for BoatEntity {
         Some(container.clone() as Arc<dyn Inventory>)
     }
 
-    /// Vanilla `AbstractBoat.tick`, without paddling and bubble columns.
+    /// Vanilla `AbstractBoat.tick`.
     fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
         let entity = &self.vehicle.entity;
+        self.tick_bubble_column();
         self.old_status.store(self.status.load());
         let status = self.get_status();
         self.status.store(Some(status));
@@ -579,10 +682,10 @@ impl EntityBase for BoatEntity {
         }
 
         if caller.is_client_authoritative() {
-            entity.velocity.store(Vector3::default());
-            // TODO: vanilla also resets `deltaRotation`, which the server doesn't track yet.
+            self.delta_rotation.store(0.0);
         } else {
             self.float_boat();
+            self.control_boat();
             entity.move_entity(caller, entity.velocity.load());
         }
         // Vanilla applies the block effects twice per tick.
@@ -708,6 +811,27 @@ impl EntityBase for BoatEntity {
     fn set_paddle_state(&self, left: bool, right: bool) {
         self.set_paddles(left, right);
     }
+
+    fn on_above_bubble_column(&self, drag_down: bool, pos: &BlockPos) {
+        self.is_above_bubble_column.store(true, Ordering::Relaxed);
+        self.bubble_column_direction_is_down
+            .store(drag_down, Ordering::Relaxed);
+        if self.bubble_time.load(Ordering::Relaxed) == 0 {
+            self.set_bubble_time(BUBBLE_COLUMN_SHAKE_TICKS);
+        }
+        crate::block::blocks::bubble_column::send_bubble_column_particles(
+            &self.vehicle.entity.world.load(),
+            pos,
+        );
+    }
+
+    fn on_inside_bubble_column(&self, drag_down: bool) {
+        crate::block::blocks::bubble_column::push_entity(&self.vehicle.entity, drag_down, false);
+        self.vehicle
+            .entity
+            .velocity_dirty
+            .store(true, Ordering::Relaxed);
+    }
     fn entity_bedrock_spawn_metadata(&self) -> Option<SyncedActorDataList> {
         let mut meta = SyncedActorDataList::new();
         meta.set(
@@ -735,5 +859,73 @@ impl EntityBase for BoatEntity {
     // (another boat: below its top) push it.
     fn is_pushable(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn boat_paddle_propulsion_and_turning_match_vanilla_directions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+
+        let boat = BoatEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::OAK_BOAT,
+        ));
+        boat.vehicle.entity.set_rotation(0.0, 0.0);
+        boat.left_paddle_moving.store(true, Ordering::Relaxed);
+        boat.right_paddle_moving.store(true, Ordering::Relaxed);
+
+        boat.control_boat();
+        let vel = boat.vehicle.entity.velocity.load();
+        assert!(vel.z > 0.039 && vel.z < 0.041);
+        assert!(vel.x.abs() < 1.0e-6);
+
+        // Single right paddle turns left (-yaw) with smaller forward acceleration.
+        boat.left_paddle_moving.store(false, Ordering::Relaxed);
+        boat.right_paddle_moving.store(true, Ordering::Relaxed);
+        boat.control_boat();
+        assert!(boat.vehicle.entity.yaw.load() < 0.0);
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boat_bubble_column_shakes_then_applies_suction_or_buoyancy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+
+        let boat = BoatEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::OAK_BOAT,
+        ));
+        let col_pos = BlockPos::new(0, 63, 0);
+
+        // Downward (magma) bubble column: 60 ticks shake, then downward suction.
+        for _ in 0..BUBBLE_COLUMN_SHAKE_TICKS {
+            boat.on_above_bubble_column(true, &col_pos);
+            boat.tick_bubble_column();
+        }
+        assert_eq!(boat.bubble_time.load(Ordering::Relaxed), 0);
+        assert!(boat.vehicle.entity.velocity.load().y < 0.0);
+
+        // Upward (soul sand) bubble column: 60 ticks shake, then upward buoyancy.
+        boat.vehicle.entity.velocity.store(Vector3::default());
+        for _ in 0..BUBBLE_COLUMN_SHAKE_TICKS {
+            boat.on_above_bubble_column(false, &col_pos);
+            boat.tick_bubble_column();
+        }
+        assert!(boat.vehicle.entity.velocity.load().y > 0.0);
+
+        world.level.shutdown().await;
+        Ok(())
     }
 }

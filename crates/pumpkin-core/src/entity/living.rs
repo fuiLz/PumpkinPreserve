@@ -2269,7 +2269,13 @@ impl LivingEntity {
             return false;
         }
 
-        if block == &Block::WATER {
+        if self.is_in_water()
+            || self
+                .entity
+                .world
+                .load()
+                .fluid_state_has_tag(&self.entity.block_pos.load(), &tag::Fluid::MINECRAFT_WATER)
+        {
             return true;
         }
 
@@ -2321,7 +2327,7 @@ impl LivingEntity {
 
                 // Fetch safe fall distance from attribute
                 let safe_distance = self.get_attribute_value(&Attributes::SAFE_FALL_DISTANCE);
-                return distance.sqrt() <= safe_distance * safe_distance;
+                return safe_distance >= 0.0 && distance <= safe_distance * safe_distance;
             }
         }
 
@@ -7694,5 +7700,71 @@ mod equipment_enchantment_tests {
         bow.enchant(&Enchantment::PUNCH, 2);
         assert_eq!(EnchantmentHelper::modify_melee_knockback(&bow, 0.0), 0.0);
         assert!(EnchantmentHelper::modify_knockback(&bow, 0.0) > 0.0);
+    }
+
+    #[tokio::test]
+    async fn fall_damage_prevention_recognizes_waterlogged_blocks_and_squared_distance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::{Entity, LivingEntity};
+        use pumpkin_data::Block;
+        use pumpkin_data::attributes::Attributes;
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_util::math::position::BlockPos;
+        use pumpkin_util::math::vector3::Vector3;
+        use pumpkin_world::world::BlockFlags;
+
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        world.level.loaded_chunks.insert(
+            pumpkin_util::math::vector2::Vector2::new(0, 0),
+            pumpkin_world::chunk::ChunkData::empty_sync(0, 0),
+        );
+
+        let pos = BlockPos::new(0, 64, 0);
+        let waterlogged_stairs = Block::OAK_STAIRS
+            .set_waterlogged(Block::OAK_STAIRS.default_state.id, true)
+            .ok_or("oak stairs should be waterloggable")?;
+        world.set_block_state(
+            &pos,
+            waterlogged_stairs,
+            BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+
+        let living = LivingEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ZOMBIE,
+        ));
+        assert!(living.should_prevent_fall_damage());
+
+        // Kelp is also a water source.
+        world.set_block_state(
+            &pos,
+            Block::KELP.default_state.id,
+            BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+        assert!(living.should_prevent_fall_damage());
+
+        // Area check: cobweb at (1, 63, 0) center (1.5, 63.5, 0.5) is sqrt(1.25) ~= 1.118 blocks
+        // from entity at (0.5, 64.0, 0.5). With safe_distance = 1.0, squared distance 1.25 > 1.0
+        // must return false; with safe_distance = 1.2, 1.25 <= 1.44 must return true.
+        world.set_block_state(
+            &pos,
+            Block::AIR.default_state.id,
+            BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+        world.set_block_state(
+            &BlockPos::new(1, 63, 0),
+            Block::COBWEB.default_state.id,
+            BlockFlags::SKIP_BLOCK_ADDED_CALLBACK | BlockFlags::UPDATE_KNOWN_SHAPE,
+        );
+        living.set_attribute_base(&Attributes::SAFE_FALL_DISTANCE, 1.0);
+        assert!(!living.should_prevent_fall_damage_in_area());
+
+        living.set_attribute_base(&Attributes::SAFE_FALL_DISTANCE, 1.2);
+        assert!(living.should_prevent_fall_damage_in_area());
+
+        world.level.shutdown().await;
+        Ok(())
     }
 }

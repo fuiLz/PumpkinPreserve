@@ -57,8 +57,9 @@ pub trait FlowingFluid: Send + Sync {
         self.get_effective_props(fluid, state_id).is_some()
     }
 
-    /// Returns correct fluid properties for a state, treating waterlogged blocks as water sources
-    /// (level 8, non-falling). Returns `None` if the state doesn't contain this fluid.
+    /// Returns correct fluid properties for a state, following vanilla `BlockState.getFluidState()`
+    /// so waterlogged blocks, kelp, seagrass, and bubble columns are treated as water sources.
+    /// Returns `None` if the state doesn't contain this fluid.
     fn get_effective_props(
         &self,
         fluid: &'static Fluid,
@@ -67,12 +68,10 @@ pub trait FlowingFluid: Send + Sync {
         if let Some(props) = FlowingFluidProperties::from_state_id(state_id, fluid) {
             return Some(props);
         }
-        // TODO: vanilla reads `getFluidState()`, so kelp, seagrass and bubble columns are water sources too.
-        if fluid.matches_type(&Fluid::WATER) {
-            let block = Block::from_state_id(state_id);
-            if block.is_waterlogged(state_id) {
-                return Some(self.get_source(false));
-            }
+        let (state_fluid, fluid_state) = Fluid::fluid_state_of(state_id);
+        if !fluid_state.is_empty && state_fluid.matches_type(fluid) {
+            let level = Level::from_amount(i32::from(fluid_state.level)).unwrap_or(Level::L8);
+            return Some(self.get_flowing(level, fluid_state.falling));
         }
         None
     }
@@ -200,7 +199,13 @@ pub trait FlowingFluid: Send + Sync {
         // Try to flow down first
         if is_hole {
             let falling_props = self.get_flowing(Level::L8, true);
-            self.spread_to(world, fluid, &below_pos, falling_props);
+            self.spread_to(
+                world,
+                fluid,
+                &below_pos,
+                BlockDirection::Down,
+                falling_props,
+            );
 
             // Check if we should also spread to sides
             if props.level == Level::L8 && props.falling == Falling::False {
@@ -496,6 +501,7 @@ pub trait FlowingFluid: Send + Sync {
         world: &Arc<World>,
         fluid: &'static Fluid,
         pos: &BlockPos,
+        _direction: BlockDirection,
         props: FlowingFluidProperties,
     ) {
         self.apply_spread(world, fluid, pos, props);
@@ -530,7 +536,47 @@ pub trait FlowingFluid: Send + Sync {
         {
             let side_pos = block_pos.offset(direction.to_offset());
 
-            self.spread_to(world, fluid, &side_pos, props);
+            self.spread_to(world, fluid, &side_pos, direction, props);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::fluid::water::FlowingWater;
+
+    #[test]
+    fn effective_props_treats_aquatic_and_waterlogged_blocks_as_water_sources()
+    -> Result<(), &'static str> {
+        let water = FlowingWater;
+        let expected_source = Some(FlowingFluidProperties {
+            level: Level::L8,
+            falling: Falling::False,
+        });
+        let waterlogged_stairs = Block::OAK_STAIRS
+            .set_waterlogged(Block::OAK_STAIRS.default_state.id, true)
+            .ok_or("oak stairs should support waterlogged property")?;
+
+        for state_id in [
+            Block::KELP.default_state.id,
+            Block::KELP_PLANT.default_state.id,
+            Block::SEAGRASS.default_state.id,
+            Block::TALL_SEAGRASS.default_state.id,
+            Block::BUBBLE_COLUMN.default_state.id,
+            waterlogged_stairs,
+        ] {
+            assert_eq!(
+                water.get_effective_props(&Fluid::WATER, state_id),
+                expected_source
+            );
+            assert_eq!(water.get_effective_props(&Fluid::LAVA, state_id), None);
+        }
+
+        assert_eq!(
+            water.get_effective_props(&Fluid::WATER, Block::AIR.default_state.id),
+            None
+        );
+        Ok(())
     }
 }
