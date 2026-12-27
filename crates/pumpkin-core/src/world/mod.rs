@@ -1634,21 +1634,20 @@ impl World {
     /// The block entities to tick: all in `active_chunks`, and the moving blocks in the ring
     /// around them, where block events already start pistons.
     // TODO: vanilla also ticks other block entities in the ring.
+    fn strict_serial_tick_order(&self) -> bool {
+        self.server
+            .upgrade()
+            .is_some_and(|s| s.advanced_config.parity.strict_serial_tick_order)
+    }
+
     fn block_entities_to_tick(
         self: &Arc<Self>,
         active_chunks: &FxHashSet<Vector2<i32>>,
     ) -> Vec<Arc<dyn BlockEntity>> {
+        // Vanilla `Level.tickBlockEntities` ticks all ticking block entities in `BLOCK_TICKING`
+        // chunks: both `active_chunks` (`ENTITY_TICKING`) and the 1-chunk outer ring around them.
         let mut block_entities =
-            Self::active_block_entities(&self.ticking_block_entities, active_chunks);
-        let in_ring = |chunk| {
-            !active_chunks.contains(&chunk) && Level::in_block_ticking_range(chunk, active_chunks)
-        };
-        block_entities.extend(
-            self.moving_blocks
-                .in_chunks(in_ring)
-                .iter()
-                .filter_map(|pos| self.get_live_block_entity(pos)),
-        );
+            Self::block_ticking_block_entities(&self.ticking_block_entities, active_chunks);
         // Moving pistons must see saved entities before their first collision pass.
         if !self.moving_blocks.is_empty() {
             block_entities.retain(|entity| {
@@ -1908,29 +1907,52 @@ impl World {
         }
         self.entity_tracker.update_all(self);
 
-        let ticking_block_entities = self.block_entities_to_tick(&active_chunks);
+        let mut ticking_block_entities = self.block_entities_to_tick(&active_chunks);
         let block_entity_count = ticking_block_entities.len();
+        let strict_serial = self.strict_serial_tick_order();
 
         let t_be = std::time::Instant::now();
+        if strict_serial {
+            ticking_block_entities.sort_unstable_by_key(|be| {
+                let p = be.get_position().0;
+                (p.x, p.y, p.z)
+            });
+        }
         if self.moving_blocks.is_empty() {
-            ticking_block_entities.par_chunks(16).for_each(|batch| {
-                for be in batch {
+            if strict_serial {
+                for be in &ticking_block_entities {
                     if !be.requires_serial_tick() {
                         be.tick(self);
                     }
                 }
-            });
+            } else {
+                ticking_block_entities.par_chunks(16).for_each(|batch| {
+                    for be in batch {
+                        if !be.requires_serial_tick() {
+                            be.tick(self);
+                        }
+                    }
+                });
+            }
         } else {
             let (moving_blocks, other_block_entities): (Vec<_>, Vec<_>) = ticking_block_entities
                 .iter()
                 .partition(|be| MovingBlocks::is_moving_block(be.as_ref()));
-            other_block_entities.par_chunks(16).for_each(|batch| {
-                for be in batch {
+            if strict_serial {
+                for be in &other_block_entities {
                     if !be.requires_serial_tick() {
                         be.tick(self);
                     }
                 }
-            });
+            } else {
+                other_block_entities.par_chunks(16).for_each(|batch| {
+                    for be in batch {
+                        if !be.requires_serial_tick() {
+                            be.tick(self);
+                        }
+                    }
+                });
+            }
             // Moving blocks push entities, so they tick one at a time like vanilla.
             self.moving_blocks.tick(self, moving_blocks);
         }
@@ -1940,7 +1962,7 @@ impl World {
             }
         }
         // Drained after all ticks, so changes (hopper -> chest) land in the same tick.
-        self.flush_block_entities(Self::active_block_entities(
+        self.flush_block_entities(Self::block_ticking_block_entities(
             &self.block_entities,
             &active_chunks,
         ));
@@ -2398,50 +2420,58 @@ impl World {
         }
         drop(unloads);
 
-        // 3. Parallel Random Ticks via Rayon
-        // TODO: vanilla runs these in order too; observers on crops get their tick order from it.
-        let world = self.clone();
-        tick_data
-            .random_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let (block_and_state, fluid) =
-                        match (scheduled_tick.tick_block, scheduled_tick.tick_fluid) {
-                            (true, true) => {
-                                let state_id = world.get_block_state_id(&pos);
-                                (
-                                    Some((state_id.to_block(), state_id)),
-                                    Some(Fluid::of_block_state(state_id)),
-                                )
-                            }
-                            (true, false) => (Some(world.get_block_and_state_id(&pos)), None),
-                            (false, true) => (None, Some(world.get_fluid(&pos))),
-                            (false, false) => (None, None),
-                        };
+        // 3. Random Ticks: strict vanilla serial order when `parity.strict_serial_tick_order` is
+        // enabled; otherwise parallel via Rayon for high throughput.
+        let run_random_tick =
+            |world: &Arc<Self>, scheduled_tick: &pumpkin_world::level::RandomTickSample| {
+                let pos = scheduled_tick.position;
+                let (block_and_state, fluid) =
+                    match (scheduled_tick.tick_block, scheduled_tick.tick_fluid) {
+                        (true, true) => {
+                            let state_id = world.get_block_state_id(&pos);
+                            (
+                                Some((state_id.to_block(), state_id)),
+                                Some(Fluid::of_block_state(state_id)),
+                            )
+                        }
+                        (true, false) => (Some(world.get_block_and_state_id(&pos)), None),
+                        (false, true) => (None, Some(world.get_fluid(&pos))),
+                        (false, false) => (None, None),
+                    };
 
-                    if let Some((block, state_id)) = block_and_state
-                        && let Some(pumpkin_block) =
-                            world.block_registry.get_pumpkin_block(block.id)
-                    {
-                        pumpkin_block.random_tick(RandomTickArgs {
-                            world: &world,
-                            block,
-                            state_id,
-                            position: &pos,
-                        });
-                    }
-
-                    if let Some(fluid) = fluid
-                        && let Some(pumpkin_fluid) =
-                            world.block_registry.get_pumpkin_fluid(fluid.id)
-                    {
-                        pumpkin_fluid.random_tick(fluid, &world, &pos);
-                    }
+                if let Some((block, state_id)) = block_and_state
+                    && let Some(pumpkin_block) = world.block_registry.get_pumpkin_block(block.id)
+                {
+                    pumpkin_block.random_tick(RandomTickArgs {
+                        world,
+                        block,
+                        state_id,
+                        position: &pos,
+                    });
                 }
-            });
+
+                if let Some(fluid) = fluid
+                    && let Some(pumpkin_fluid) = world.block_registry.get_pumpkin_fluid(fluid.id)
+                {
+                    pumpkin_fluid.random_tick(fluid, world, &pos);
+                }
+            };
+        if self.strict_serial_tick_order() {
+            for scheduled_tick in &tick_data.random_ticks {
+                run_random_tick(self, scheduled_tick);
+            }
+        } else {
+            let world = self.clone();
+            tick_data
+                .random_ticks
+                .par_chunks(BATCH_SIZE)
+                .for_each(|batch| {
+                    let world = world.clone();
+                    for scheduled_tick in batch {
+                        run_random_tick(&world, scheduled_tick);
+                    }
+                });
+        }
         *self
             .tick_data
             .lock()
@@ -6143,21 +6173,29 @@ impl World {
         (!event.cancelled() && self.get_block_state_id(position) == state_id).then_some(event)
     }
 
-    fn active_block_entities(
+    fn block_ticking_block_entities(
         entities: &DashMap<Vector2<i32>, FxHashMap<BlockPos, Arc<dyn BlockEntity>>, FxBuildHasher>,
         active_chunks: &FxHashSet<Vector2<i32>>,
     ) -> Vec<Arc<dyn BlockEntity>> {
         let mut snapshot = Vec::new();
-        if entities.len() < active_chunks.len() {
+        if entities.len() <= active_chunks.len().saturating_mul(9) {
             for chunk in entities {
-                if active_chunks.contains(chunk.key()) {
+                if Level::in_block_ticking_range(*chunk.key(), active_chunks) {
                     snapshot.extend(chunk.values().cloned());
                 }
             }
         } else {
-            for pos in active_chunks {
-                if let Some(chunk) = entities.get(pos) {
-                    snapshot.extend(chunk.values().cloned());
+            let mut visited = FxHashSet::default();
+            for &center in active_chunks {
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        let pos = center.add_raw(dx, dz);
+                        if visited.insert(pos)
+                            && let Some(chunk) = entities.get(&pos)
+                        {
+                            snapshot.extend(chunk.values().cloned());
+                        }
+                    }
                 }
             }
         }

@@ -859,3 +859,66 @@ pub fn push_entities_up(
         entity.teleport(target, None, None, entity_world);
     }
 }
+
+#[cfg(test)]
+mod comparator_output_tests {
+    use super::calculate_comparator_output;
+    use pumpkin_data::item::Item;
+    use pumpkin_data::item_stack::ItemStack;
+    use pumpkin_inventory::{Clearable, Inventory};
+    use std::any::Any;
+
+    struct CustomMaxStackInventory {
+        slots: Vec<ItemStack>,
+        max_per_stack: u8,
+    }
+
+    impl Clearable for CustomMaxStackInventory {
+        fn clear(&self) {}
+    }
+
+    impl Inventory for CustomMaxStackInventory {
+        fn size(&self) -> usize {
+            self.slots.len()
+        }
+        fn is_empty(&self) -> bool {
+            self.slots.iter().all(ItemStack::is_empty)
+        }
+        fn get_stack(&self, slot: usize) -> ItemStack {
+            self.slots
+                .get(slot)
+                .cloned()
+                .unwrap_or_else(|| ItemStack::EMPTY.clone())
+        }
+        fn remove_stack(&self, _slot: usize) -> ItemStack {
+            ItemStack::EMPTY.clone()
+        }
+        fn remove_stack_specific(&self, _slot: usize, _amount: u8) -> ItemStack {
+            ItemStack::EMPTY.clone()
+        }
+        fn set_stack(&self, _slot: usize, _stack: ItemStack) {}
+        fn get_max_count_per_stack(&self) -> u8 {
+            self.max_per_stack
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn comparator_output_uses_min_of_inventory_max_and_stack_max() {
+        // 1 item of max-stack-64 in a 1-slot inventory capped at max_count_per_stack = 1 => full (15)
+        let capped_inv = CustomMaxStackInventory {
+            slots: vec![ItemStack::new(1, &Item::STONE)],
+            max_per_stack: 1,
+        };
+        assert_eq!(calculate_comparator_output(&capped_inv), 15);
+
+        // 16 ender pearls (stack max = 16) in a 1-slot inventory with max_count_per_stack = 64 => full (15)
+        let stack_limited_inv = CustomMaxStackInventory {
+            slots: vec![ItemStack::new(16, &Item::ENDER_PEARL)],
+            max_per_stack: 64,
+        };
+        assert_eq!(calculate_comparator_output(&stack_limited_inv), 15);
+    }
+}

@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     thread,
 };
 use tokio::time::timeout;
@@ -92,6 +92,8 @@ pub struct Level {
     schedule_tick_counts: AtomicU64,
     /// Level tick the scheduled ticks count from; advanced by `get_tick_data`.
     tick_clock: AtomicI64,
+    /// Vanilla `Level.randValue`: LCG state (`* 3 + 1013904223`) used by `getBlockRandomPos`.
+    random_tick_lcg: AtomicU32,
 
     // Chunks that are paired with chunk watchers. When a chunk is no longer watched, it is removed
     // from the loaded chunks map and sent to the underlying ChunkIO
@@ -450,6 +452,7 @@ impl Level {
             entity_saver,
             schedule_tick_counts: AtomicU64::new(0),
             tick_clock: AtomicI64::new(0),
+            random_tick_lcg: AtomicU32::new(rand::random::<u32>()),
             loaded_chunks: Arc::default(),
             io_lock: Arc::default(),
             loaded_chunk_changes: Arc::new(SegQueue::new()),
@@ -763,6 +766,18 @@ impl Level {
         });
     }
 
+    /// Vanilla `Level.getBlockRandomPos` LCG step (`randValue = randValue * 3 + 1013904223`).
+    /// Returns `(x_offset, y_in_section, z_offset)` in `0..16`.
+    #[must_use]
+    pub const fn next_random_tick_offsets(lcg: &mut u32) -> (usize, usize, usize) {
+        *lcg = lcg.wrapping_mul(3).wrapping_add(1_013_904_223);
+        let i = *lcg >> 2;
+        let x_offset = (i & 0xF) as usize;
+        let z_offset = ((i >> 8) & 0xF) as usize;
+        let y_in_section = ((i >> 16) & 0xF) as usize;
+        (x_offset, y_in_section, z_offset)
+    }
+
     /// Advances the level tick and fills `ticks` (cleared first) with the due random and block
     /// ticks. The fluid ticks come from `collect_fluid_ticks` once the block ticks ran.
     pub fn get_tick_data(
@@ -777,52 +792,55 @@ impl Level {
         self.tick_clock.fetch_add(1, Ordering::Relaxed);
         self.apply_entity_tick_updates(ticks);
 
-        // 1. Process active chunks (random ticks, block entities)
-        for pos in active_chunks {
-            if let Some(chunk) = self.loaded_chunks.get(pos) {
-                let chunk = chunk.value();
-                let chunk_x_base = chunk.x * 16;
-                let chunk_z_base = chunk.z * 16;
-                let section_count = chunk.section.count;
+        // 1. Process active chunks (random ticks using vanilla LCG)
+        if samples_per_section > 0 {
+            let mut lcg = self.random_tick_lcg.load(Ordering::Relaxed);
+            for pos in active_chunks {
+                if let Some(chunk) = self.loaded_chunks.get(pos) {
+                    let chunk = chunk.value();
+                    let chunk_x_base = chunk.x * 16;
+                    let chunk_z_base = chunk.z * 16;
+                    let section_count = chunk.section.count;
 
-                // Use the bitmask to skip sections
-                let mask = chunk.section.randomly_ticking_mask.load();
-                if mask.iter().any(|&word| word != 0) {
-                    let sections = chunk
-                        .section
-                        .block_sections
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let min_y = chunk.section.min_y;
+                    // Use the bitmask to skip sections
+                    let mask = chunk.section.randomly_ticking_mask.load();
+                    if mask.iter().any(|&word| word != 0) {
+                        let sections = chunk
+                            .section
+                            .block_sections
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let min_y = chunk.section.min_y;
 
-                    for i in crate::chunk::iter_random_tick_sections(mask)
-                        .take_while(|&i| i < section_count.min(sections.len()))
-                    {
-                        let y_base = min_y + (i as i32 * 16);
-                        for _ in 0..samples_per_section {
-                            let r = rand::random::<u32>();
-                            let x_offset = (r & 0xF) as usize;
-                            let z_offset = (r >> 8 & 0xF) as usize;
-                            let y_in_section = ((r >> 4) & 0xF) as usize;
+                        for i in crate::chunk::iter_random_tick_sections(mask)
+                            .take_while(|&i| i < section_count.min(sections.len()))
+                        {
+                            let y_base = min_y + (i as i32 * 16);
+                            for _ in 0..samples_per_section {
+                                let (x_offset, y_in_section, z_offset) =
+                                    Self::next_random_tick_offsets(&mut lcg);
 
-                            let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
-                            let tick_block = has_random_ticks(block_state_id);
-                            let tick_fluid = has_random_ticking_fluid(block_state_id);
-                            if tick_block || tick_fluid {
-                                ticks.random_ticks.push(RandomTickSample {
-                                    position: BlockPos::new(
-                                        chunk_x_base + x_offset as i32,
-                                        y_base + y_in_section as i32,
-                                        chunk_z_base + z_offset as i32,
-                                    ),
-                                    tick_block,
-                                    tick_fluid,
-                                });
+                                let block_state_id =
+                                    sections[i].get(x_offset, y_in_section, z_offset);
+                                let tick_block = has_random_ticks(block_state_id);
+                                let tick_fluid = has_random_ticking_fluid(block_state_id);
+                                if tick_block || tick_fluid {
+                                    ticks.random_ticks.push(RandomTickSample {
+                                        position: BlockPos::new(
+                                            chunk_x_base + x_offset as i32,
+                                            y_base + y_in_section as i32,
+                                            chunk_z_base + z_offset as i32,
+                                        ),
+                                        tick_block,
+                                        tick_fluid,
+                                    });
+                                }
                             }
                         }
                     }
                 }
             }
+            self.random_tick_lcg.store(lcg, Ordering::Relaxed);
         }
 
         // 2. Scheduled block ticks. Fluid ticks follow in `collect_fluid_ticks`.
@@ -2442,5 +2460,35 @@ mod tests {
         let end_level =
             Level::from_root_folder(&config, root.clone(), 0, Dimension::THE_END).unwrap();
         assert_eq!(end_level.level_folder.dim_folder, root.join("DIM1"));
+    }
+
+    #[test]
+    fn random_tick_lcg_matches_vanilla_formula() {
+        let mut lcg: u32 = 0;
+        let first = Level::next_random_tick_offsets(&mut lcg);
+        let expected_state = 0u32.wrapping_mul(3).wrapping_add(1_013_904_223);
+        let i = expected_state >> 2;
+        assert_eq!(lcg, expected_state);
+        assert_eq!(
+            first,
+            (
+                (i & 0xF) as usize,
+                ((i >> 16) & 0xF) as usize,
+                ((i >> 8) & 0xF) as usize,
+            )
+        );
+
+        let second = Level::next_random_tick_offsets(&mut lcg);
+        let expected_state2 = expected_state.wrapping_mul(3).wrapping_add(1_013_904_223);
+        let i2 = expected_state2 >> 2;
+        assert_eq!(lcg, expected_state2);
+        assert_eq!(
+            second,
+            (
+                (i2 & 0xF) as usize,
+                ((i2 >> 16) & 0xF) as usize,
+                ((i2 >> 8) & 0xF) as usize,
+            )
+        );
     }
 }

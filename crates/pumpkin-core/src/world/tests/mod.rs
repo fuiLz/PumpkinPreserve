@@ -3636,3 +3636,114 @@ async fn generated_shape_removal_respects_cancellation_and_retries_replacements(
     server.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn outer_ring_non_moving_block_entities_tick_and_parity_config_defaults_parallel() {
+    use crate::block::entities::hopper::HopperBlockEntity;
+    use pumpkin_config::parity::ParityConfig;
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_world::chunk::ChunkData;
+    use rustc_hash::FxHashSet;
+
+    assert!(
+        !ParityConfig::default().strict_serial_tick_order,
+        "strict_serial_tick_order must default to false (parallel)"
+    );
+
+    let server = TestServer::new();
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+
+    let active_chunk = Vector2::new(0, 0);
+    let ring_chunk = Vector2::new(1, 0); // Chebyshev distance 1 from active_chunk
+    let far_chunk = Vector2::new(2, 0); // Chebyshev distance 2 from active_chunk
+
+    for chunk in [active_chunk, ring_chunk, far_chunk] {
+        world
+            .level
+            .loaded_chunks
+            .insert(chunk, ChunkData::empty_sync(chunk.x, chunk.y));
+    }
+
+    let pos_active = BlockPos::new(2, 64, 2);
+    let pos_ring = BlockPos::new(18, 64, 2);
+    let pos_far = BlockPos::new(34, 64, 2);
+
+    world.add_block_entity(Arc::new(HopperBlockEntity::new(pos_active)));
+    world.add_block_entity(Arc::new(HopperBlockEntity::new(pos_ring)));
+    world.add_block_entity(Arc::new(HopperBlockEntity::new(pos_far)));
+
+    let active_chunks = FxHashSet::from_iter([active_chunk]);
+    let to_tick = world.block_entities_to_tick(&active_chunks);
+    let positions: FxHashSet<BlockPos> = to_tick.iter().map(|be| be.get_position()).collect();
+
+    assert!(positions.contains(&pos_active));
+    assert!(
+        positions.contains(&pos_ring),
+        "non-moving block entity in 1-chunk outer ring must tick"
+    );
+    assert!(
+        !positions.contains(&pos_far),
+        "block entity 2 chunks outside active area must not tick"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn nether_portal_teleport_places_3x3_portal_ticket() {
+    use crate::entity::r#type::from_type;
+    use crate::plugin::api::events::player::player_teleport::TeleportCause;
+    use crate::world::portal::{PortalDestination, TeleportTransition};
+    use pumpkin_data::{dimension::Dimension, entity::EntityType};
+    use pumpkin_util::math::vector3::Vector3;
+    use pumpkin_world::chunk::ChunkData;
+
+    let server = TestServer::new();
+    let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+
+    let start = BlockPos::new(2, 64, 2);
+    let dest = BlockPos::new(160, 64, 160);
+    let dest_chunk = dest.chunk_position();
+    world
+        .level
+        .loaded_chunks
+        .insert(start.chunk_position(), ChunkData::empty_sync(0, 0));
+    world.level.loaded_chunks.insert(
+        dest_chunk,
+        ChunkData::empty_sync(dest_chunk.x, dest_chunk.y),
+    );
+
+    let cow = from_type(&EntityType::COW, start.to_f64(), &world, Uuid::new_v4());
+    assert!(world.add_entity_silent(cow.clone()));
+    let entity_id = cow.get_entity().entity_id;
+
+    world.queue_portal_teleport(
+        entity_id,
+        TeleportCause::NetherPortal,
+        PortalDestination::Ready(TeleportTransition {
+            new_world: world.clone(),
+            position: Vector3::new(160.5, 64.0, 160.5),
+            yaw: None,
+            pitch: None,
+            missing_respawn_block: false,
+            relative_rotation: false,
+        }),
+    );
+    world.drain_pending_portal_teleports();
+
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            let chunk = dest_chunk.add_raw(dx, dz);
+            assert!(
+                world.has_portal_ticket(chunk),
+                "chunk {chunk:?} within 3x3 of nether portal destination must be force-loaded"
+            );
+        }
+    }
+    assert!(
+        !world.has_portal_ticket(dest_chunk.add_raw(2, 0)),
+        "chunk outside 3x3 portal ticket must not be force-loaded"
+    );
+
+    server.shutdown().await;
+}

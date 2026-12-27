@@ -31,6 +31,7 @@ pub struct BarrelBlockEntity {
     // Viewer
     viewers: ViewerCountTracker,
     pub metadata: super::ContainerMetadata,
+    pub loot: super::ContainerLoot,
 }
 
 impl BlockEntity for BarrelBlockEntity {
@@ -46,6 +47,8 @@ impl BlockEntity for BarrelBlockEntity {
     where
         Self: Sized,
     {
+        let loot = super::ContainerLoot::from_nbt(nbt);
+        let has_loot = loot.has_loot_table();
         let mut barrel = Self {
             position,
             items: RwLock::new(from_fn(|_| ItemStack::EMPTY.clone())),
@@ -53,22 +56,41 @@ impl BlockEntity for BarrelBlockEntity {
             comparator_dirty: AtomicBool::new(false),
             viewers: ViewerCountTracker::new(),
             metadata: super::ContainerMetadata::from_nbt(nbt),
+            loot,
         };
 
-        pumpkin_inventory::sync_read_items_from_nbt(
-            nbt,
-            barrel
-                .items
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        if !has_loot {
+            pumpkin_inventory::sync_read_items_from_nbt(
+                nbt,
+                barrel
+                    .items
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
 
         barrel
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
-        self.write_inventory_nbt(nbt, true);
+        if !self.loot.write_nbt(nbt) {
+            self.write_inventory_nbt(nbt, true);
+        }
         self.metadata.write_nbt(nbt);
+    }
+
+    fn has_loot_table(&self) -> bool {
+        self.loot.has_loot_table()
+    }
+
+    fn loot_table_key(&self) -> Option<String> {
+        self.loot.loot_table_key()
+    }
+
+    fn unpack_loot_table_with(&self, generate: &mut dyn FnMut(String, i64) -> Vec<ItemStack>) {
+        if self.loot.unpack_into_slots(&self.items, generate) {
+            self.mark_dirty();
+        }
     }
 
     fn apply_item_components(&self, stack: &ItemStack) {
@@ -179,6 +201,7 @@ impl BarrelBlockEntity {
             comparator_dirty: AtomicBool::new(false),
             viewers: ViewerCountTracker::new(),
             metadata: super::ContainerMetadata::default(),
+            loot: super::ContainerLoot::default(),
         }
     }
 

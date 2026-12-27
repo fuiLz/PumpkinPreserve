@@ -37,6 +37,7 @@ pub struct ShulkerBoxBlockEntity {
     // Viewer
     pub viewers: ViewerCountTracker,
     pub metadata: super::ContainerMetadata,
+    pub loot: super::ContainerLoot,
 }
 
 impl BlockEntity for ShulkerBoxBlockEntity {
@@ -52,6 +53,8 @@ impl BlockEntity for ShulkerBoxBlockEntity {
     where
         Self: Sized,
     {
+        let loot = super::ContainerLoot::from_nbt(nbt);
+        let has_loot = loot.has_loot_table();
         let mut shulker_box = Self {
             position,
             items: RwLock::new(from_fn(|_| ItemStack::EMPTY.clone())),
@@ -61,22 +64,41 @@ impl BlockEntity for ShulkerBoxBlockEntity {
             progress: AtomicCell::new(0.0),
             viewers: ViewerCountTracker::new(),
             metadata: super::ContainerMetadata::from_nbt(nbt),
+            loot,
         };
 
-        pumpkin_inventory::sync_read_items_from_nbt(
-            nbt,
-            shulker_box
-                .items
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        if !has_loot {
+            pumpkin_inventory::sync_read_items_from_nbt(
+                nbt,
+                shulker_box
+                    .items
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
 
         shulker_box
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
-        self.write_inventory_nbt(nbt, true);
+        if !self.loot.write_nbt(nbt) {
+            self.write_inventory_nbt(nbt, true);
+        }
         self.metadata.write_nbt(nbt);
+    }
+
+    fn has_loot_table(&self) -> bool {
+        self.loot.has_loot_table()
+    }
+
+    fn loot_table_key(&self) -> Option<String> {
+        self.loot.loot_table_key()
+    }
+
+    fn unpack_loot_table_with(&self, generate: &mut dyn FnMut(String, i64) -> Vec<ItemStack>) {
+        if self.loot.unpack_into_slots(&self.items, generate) {
+            self.mark_dirty();
+        }
     }
 
     fn is_ticking(&self) -> bool {
@@ -229,6 +251,7 @@ impl ShulkerBoxBlockEntity {
             progress: AtomicCell::new(0.0),
             viewers: ViewerCountTracker::new(),
             metadata: super::ContainerMetadata::default(),
+            loot: super::ContainerLoot::default(),
         }
     }
 

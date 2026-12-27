@@ -6090,6 +6090,8 @@ impl Player {
                         ));
                     }
                     new_world.place_portal_ticket(BlockPos::floored_v(position));
+                } else if cause == TeleportCause::NetherPortal {
+                    new_world.place_portal_ticket(BlockPos::floored_v(position));
                 }
 
                 if let Some(vehicle_id) = mount_vehicle_id {
@@ -9663,7 +9665,10 @@ impl EntityBase for Player {
                 self.stop_sleep_in_bed(true, true);
             }
             self.send_teleport(position, yaw, pitch, cause);
-            if cause == TeleportCause::EndGateway {
+            if matches!(
+                cause,
+                TeleportCause::EndGateway | TeleportCause::NetherPortal
+            ) {
                 world.place_portal_ticket(BlockPos::floored_v(position));
             }
             let entity = self.get_entity();

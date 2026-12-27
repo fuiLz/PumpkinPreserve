@@ -471,6 +471,74 @@ impl ContainerMetadata {
     }
 }
 
+/// Vanilla `RandomizableContainer` loot table state shared by non-chest container block entities
+/// (barrel, shulker box, dispenser, dropper, hopper, crafter).
+#[derive(Default)]
+pub struct ContainerLoot {
+    pub loot_table: std::sync::Mutex<Option<String>>,
+    pub loot_table_seed: i64,
+}
+
+impl ContainerLoot {
+    #[must_use]
+    pub fn from_nbt(nbt: &NbtCompound) -> Self {
+        let loot_table = nbt.get_string("LootTable").map(ToString::to_string);
+        let loot_table_seed = nbt.get_numeric_long("LootTableSeed").unwrap_or(0);
+        Self {
+            loot_table: std::sync::Mutex::new(loot_table),
+            loot_table_seed,
+        }
+    }
+
+    /// Writes `LootTable` (and `LootTableSeed` when non-zero) and returns `true` when a pending
+    /// loot table is present (callers skip saving `Items`, matching vanilla `trySaveLootTable`).
+    pub fn write_nbt(&self, nbt: &mut NbtCompound) -> bool {
+        let key = self
+            .loot_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(key) = key {
+            nbt.put_string("LootTable", key);
+            if self.loot_table_seed != 0 {
+                nbt.put_long("LootTableSeed", self.loot_table_seed);
+            }
+            return true;
+        }
+        false
+    }
+
+    #[must_use]
+    pub fn has_loot_table(&self) -> bool {
+        self.loot_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    #[must_use]
+    pub fn loot_table_key(&self) -> Option<String> {
+        self.loot_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn unpack_into_slots<const N: usize>(
+        &self,
+        items: &std::sync::RwLock<[ItemStack; N]>,
+        generate: &mut dyn FnMut(String, i64) -> Vec<ItemStack>,
+    ) -> bool {
+        crate::world::loot::unpack_loot_into_slots(
+            &self.loot_table,
+            self.loot_table_seed,
+            items,
+            generate,
+        )
+        .is_some()
+    }
+}
+
 pub fn apply_container_items_to_slice(stack: &ItemStack, items: &mut [ItemStack]) -> bool {
     let Some(container) =
         stack.get_data_component::<pumpkin_data::data_component_impl::ContainerImpl>()

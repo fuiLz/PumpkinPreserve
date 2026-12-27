@@ -40,6 +40,7 @@ pub struct HopperBlockEntity {
     pub cooldown_time: AtomicI32,
     pub ticked_game_time: AtomicI64,
     pub metadata: super::ContainerMetadata,
+    pub loot: super::ContainerLoot,
 }
 
 #[must_use]
@@ -70,7 +71,9 @@ impl BlockEntity for HopperBlockEntity {
             TRANSFER_COOLDOWN_TAG,
             NbtTag::Int(self.cooldown_time.load(Ordering::Relaxed)),
         );
-        self.write_inventory_nbt(nbt, true);
+        if !self.loot.write_nbt(nbt) {
+            self.write_inventory_nbt(nbt, true);
+        }
         self.metadata.write_nbt(nbt);
     }
 
@@ -78,6 +81,8 @@ impl BlockEntity for HopperBlockEntity {
     where
         Self: Sized,
     {
+        let loot = super::ContainerLoot::from_nbt(nbt);
+        let has_loot = loot.has_loot_table();
         let mut hopper = Self {
             position,
             items: RwLock::new(from_fn(|_| ItemStack::EMPTY.clone())),
@@ -89,15 +94,18 @@ impl BlockEntity for HopperBlockEntity {
             ),
             ticked_game_time: AtomicI64::new(0),
             metadata: super::ContainerMetadata::from_nbt(nbt),
+            loot,
         };
 
-        pumpkin_inventory::sync_read_items_from_nbt(
-            nbt,
-            hopper
-                .items
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        if !has_loot {
+            pumpkin_inventory::sync_read_items_from_nbt(
+                nbt,
+                hopper
+                    .items
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
 
         hopper
     }
@@ -208,6 +216,20 @@ impl BlockEntity for HopperBlockEntity {
     fn has_unsaved_changes(&self, saved: &NbtCompound) -> bool {
         self.is_dirty() || self.cooldown_changed(saved)
     }
+
+    fn has_loot_table(&self) -> bool {
+        self.loot.has_loot_table()
+    }
+
+    fn loot_table_key(&self) -> Option<String> {
+        self.loot.loot_table_key()
+    }
+
+    fn unpack_loot_table_with(&self, generate: &mut dyn FnMut(String, i64) -> Vec<ItemStack>) {
+        if self.loot.unpack_into_slots(&self.items, generate) {
+            self.mark_dirty();
+        }
+    }
 }
 
 impl HopperBlockEntity {
@@ -235,6 +257,7 @@ impl HopperBlockEntity {
             cooldown_time: AtomicI32::new(Self::NO_COOLDOWN_TIME),
             ticked_game_time: AtomicI64::new(0),
             metadata: super::ContainerMetadata::default(),
+            loot: super::ContainerLoot::default(),
         }
     }
 
@@ -289,8 +312,7 @@ impl HopperBlockEntity {
         if ChestLikeProperties::handles_block_id(block.id) {
             chest_container(world, block, pos, state.id, &entity)
         } else {
-            // TODO vanilla `RandomizableContainerBlockEntity.getItem` unpacks barrels, shulker boxes,
-            // dispensers, droppers, hoppers and crafters. Only chests unpack in `chest_container`.
+            crate::block::blocks::chests::unpack_loot_table(world, &entity, None);
             entity.get_container()
         }
     }
@@ -409,12 +431,21 @@ impl HopperBlockEntity {
     }
 
     fn try_move_items(&self, state: HopperLikeProperties, world: &Arc<World>) {
+        self.try_move_items_with(state, world, || self.suck_in_items(world));
+    }
+
+    fn try_move_items_with(
+        &self,
+        state: HopperLikeProperties,
+        world: &Arc<World>,
+        suck: impl FnOnce() -> bool,
+    ) {
         // Emptiness before the cooldown check, so a just inserted item isn't ejected this tick.
         let has_items = !self.is_empty();
         if self.cooldown_time.load(Ordering::Relaxed) <= 0 && state.enabled {
             let mut success = has_items && self.eject_items(world, state.facing);
             if !self.inventory_full() {
-                success |= self.suck_in_items(world);
+                success |= suck();
             }
             if success {
                 // Vanilla `setCooldown(8)`: overrides a cooldown an insert set during this move.
@@ -423,6 +454,46 @@ impl HopperBlockEntity {
                 self.mark_dirty();
             }
         }
+    }
+
+    /// Vanilla `HopperBlockEntity.entityInside`: an item entity touching `SUCK_AABB` is pulled
+    /// immediately through `try_move_items_with`, respecting cooldown and enabled state.
+    pub fn on_entity_inside(
+        &self,
+        world: &Arc<World>,
+        state_id: BlockStateId,
+        entity: &dyn EntityBase,
+    ) {
+        let Some(item_entity) = entity.get_item_entity() else {
+            return;
+        };
+        let (is_empty, item_id) = {
+            let stack = item_entity
+                .get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (stack.is_empty(), stack.item.registry_key)
+        };
+        if is_empty {
+            return;
+        }
+        let item_bb = entity.get_entity().bounding_box.load();
+        if !item_bb.intersects(&SUCK_AABB.at_pos(self.position)) {
+            return;
+        }
+        let state = HopperLikeProperties::from_state_id(state_id);
+        self.try_move_items_with(state, world, || {
+            if world.cancelled_by_plugin(|| {
+                InventoryPickupItemEvent::new(
+                    self.position,
+                    item_entity.get_entity().entity_id,
+                    item_id.to_string(),
+                )
+            }) {
+                return false;
+            }
+            Self::pickup_item_entity(self, item_entity)
+        });
     }
 
     fn inventory_full(&self) -> bool {
@@ -1297,5 +1368,92 @@ mod tests {
             .is_empty()
         );
         assert_eq!(dst_not_yet_ticked.cooldown_time.load(Ordering::Relaxed), 8);
+    }
+
+    #[tokio::test]
+    async fn hopper_entity_inside_picks_up_touching_item_respecting_cooldown() {
+        use crate::entity::Entity;
+        use crate::entity::ai::test_support;
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+        use pumpkin_world::world::BlockFlags;
+
+        let dir = tempfile::tempdir().unwrap();
+        let world = test_support::world(&dir);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+
+        let pos = BlockPos::new(2, 64, 2);
+        let mut props = HopperLikeProperties::default(&Block::HOPPER);
+        props.enabled = true;
+        let state_id = props.to_state_id(&Block::HOPPER);
+        world.set_block_state(&pos, state_id, BlockFlags::FORCE_STATE);
+        let hopper = Arc::new(HopperBlockEntity::new(pos));
+        world.add_block_entity(hopper.clone());
+
+        // Spawn an item entity sitting inside `SUCK_AABB` (y = 64.9).
+        let base = Entity::new(
+            world.clone(),
+            Vector3::new(2.5, 64.9, 2.5),
+            &EntityType::ITEM,
+        );
+        let item_entity = ItemEntity::new(base, ItemStack::new(3, &Item::DIAMOND));
+        hopper.on_entity_inside(&world, state_id, &item_entity);
+
+        assert_eq!(hopper.get_stack(0).item.id, Item::DIAMOND.id);
+        assert_eq!(hopper.get_stack(0).item_count, 3);
+        assert_eq!(
+            hopper.cooldown_time.load(Ordering::Relaxed),
+            HopperBlockEntity::MOVE_ITEM_SPEED
+        );
+
+        // While on cooldown, a second touching item is NOT picked up immediately.
+        let base2 = Entity::new(
+            world.clone(),
+            Vector3::new(2.5, 64.9, 2.5),
+            &EntityType::ITEM,
+        );
+        let item_entity2 = ItemEntity::new(base2, ItemStack::new(1, &Item::EMERALD));
+        hopper.on_entity_inside(&world, state_id, &item_entity2);
+        assert!(hopper.get_stack(1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn hopper_unpacks_non_chest_container_loot_table() {
+        use crate::block::entities::barrel::BarrelBlockEntity;
+        use crate::entity::ai::test_support;
+        use pumpkin_util::math::vector2::Vector2;
+        use pumpkin_world::chunk::ChunkData;
+        use pumpkin_world::world::BlockFlags;
+
+        let dir = tempfile::tempdir().unwrap();
+        let world = test_support::world(&dir);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+
+        let barrel_pos = BlockPos::new(4, 65, 4);
+        world.set_block_state(
+            &barrel_pos,
+            Block::BARREL.default_state.id,
+            BlockFlags::FORCE_STATE,
+        );
+        let mut nbt = NbtCompound::new();
+        nbt.put_string("LootTable", "minecraft:chests/simple_dungeon".to_string());
+        nbt.put_long("LootTableSeed", 42);
+        let barrel = Arc::new(BarrelBlockEntity::from_nbt(&nbt, barrel_pos));
+        assert!(barrel.has_loot_table());
+        world.add_block_entity(barrel.clone());
+
+        let container = HopperBlockEntity::get_container_at(&world, &barrel_pos);
+        assert!(container.is_some());
+        assert!(
+            !barrel.has_loot_table(),
+            "hopper accessing a non-chest container must unpack its pending loot table"
+        );
     }
 }

@@ -184,49 +184,28 @@ impl PistonBlock {
         // Reduce Piston
         let pulled_blocks = if sticky && r#type == 1 {
             let pull_pos = pos.offset_dir(dir.to_offset(), 2);
-            let mut preview = PistonHandler::new(world, *pos, dir, false);
-            let mut affected = if preview.calculate_push() {
-                let mut affected =
-                    Vec::with_capacity(preview.moved_blocks.len() + preview.broken_blocks.len());
-                affected.extend_from_slice(&preview.moved_blocks);
-                affected.extend_from_slice(&preview.broken_blocks);
-                affected
-            } else {
+            let will_drop = world.get_block(&pull_pos) == &Block::MOVING_PISTON
+                && world.get_block_entity(&pull_pos).is_some_and(|entity| {
+                    entity
+                        .as_any()
+                        .downcast_ref::<PistonBlockEntity>()
+                        .is_some_and(|piston| piston.facing == dir && piston.extending)
+                });
+            if will_drop {
                 Vec::new()
-            };
-            // A retracting sticky piston finishes an extending `MOVING_PISTON` at `pull_pos`
-            // (with `last_progress >= 0.5`) before pulling it; preview with that restored state
-            // so slime/honey attachments are included without mutating the world pre-event.
-            if affected.is_empty()
-                && world.get_block(&pull_pos) == &Block::MOVING_PISTON
-                && let Some(entity) = world.get_block_entity(&pull_pos)
-                && let Some(piston) = entity.as_any().downcast_ref::<PistonBlockEntity>()
-                && piston.facing == dir
-                && piston.extending
-                && piston.last_progress.load() >= 0.5
-            {
-                let pushed_state = piston.pushed_block_state;
-                let pushed_block = Block::from_state_id(pushed_state.id);
-                if !pushed_state.is_air()
-                    && Self::is_movable(pushed_block, pushed_state, dir.opposite(), false, dir)
-                    && (pushed_block.piston_behavior == PistonBehavior::Normal
-                        || pushed_block == &Block::PISTON
-                        || pushed_block == &Block::STICKY_PISTON)
-                {
-                    let mut restored_preview = PistonHandler::new_with_override(
-                        world,
-                        *pos,
-                        dir,
-                        false,
-                        Some((pull_pos, pushed_block, pushed_state)),
+            } else {
+                let mut preview = PistonHandler::new(world, *pos, dir, false);
+                if preview.calculate_push() {
+                    let mut affected = Vec::with_capacity(
+                        preview.moved_blocks.len() + preview.broken_blocks.len(),
                     );
-                    if restored_preview.calculate_push() {
-                        affected.extend_from_slice(&restored_preview.moved_blocks);
-                        affected.extend_from_slice(&restored_preview.broken_blocks);
-                    }
+                    affected.extend_from_slice(&preview.moved_blocks);
+                    affected.extend_from_slice(&preview.broken_blocks);
+                    affected
+                } else {
+                    Vec::new()
                 }
             }
-            affected
         } else {
             Vec::new()
         };
@@ -571,8 +550,34 @@ fn move_piston(
 
 #[cfg(test)]
 mod tests {
-    use super::PistonBlock;
-    use pumpkin_data::{Block, BlockDirection};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use super::{PistonBlock, PistonProps, try_move};
+    use crate::block::entities::piston::PistonBlockEntity;
+    use crate::entity::ai::test_support;
+    use pumpkin_data::{
+        Block, BlockDirection, BlockStateId,
+        block_properties::{
+            Facing, MovingPistonLikeProperties, PistonHeadLikeProperties, PistonType,
+        },
+    };
+    use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
+    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
+    fn extended_sticky_piston_state(facing: Facing) -> BlockStateId {
+        let mut props = PistonProps::default(&Block::STICKY_PISTON);
+        props.facing = facing;
+        props.extended = true;
+        props.to_state_id(&Block::STICKY_PISTON)
+    }
+
+    fn piston_head_state(facing: Facing) -> BlockStateId {
+        let mut props = PistonHeadLikeProperties::default(&Block::PISTON_HEAD);
+        props.facing = facing;
+        props.r#type = PistonType::Sticky;
+        props.to_state_id(&Block::PISTON_HEAD)
+    }
 
     #[test]
     fn blocks_with_block_entities_are_not_movable() {
@@ -594,5 +599,150 @@ mod tests {
                 block.name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sticky_piston_normal_retract_pulls_settled_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = test_support::world(&dir);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        Arc::make_mut(&mut *world.active_chunks.write().unwrap()).insert(Vector2::new(0, 0));
+
+        let piston_pos = BlockPos::new(2, 64, 2);
+        let head_pos = BlockPos::new(3, 64, 2);
+        let pull_pos = BlockPos::new(4, 64, 2);
+
+        world.set_block_state(
+            &piston_pos,
+            extended_sticky_piston_state(Facing::East),
+            BlockFlags::FORCE_STATE,
+        );
+        world.set_block_state(
+            &head_pos,
+            piston_head_state(Facing::East),
+            BlockFlags::FORCE_STATE,
+        );
+        world.set_block_state(
+            &pull_pos,
+            Block::GOLD_BLOCK.default_state.id,
+            BlockFlags::FORCE_STATE,
+        );
+
+        let retracted = PistonBlock::handle_synced_block_event(
+            &Block::STICKY_PISTON,
+            &world,
+            &piston_pos,
+            1,
+            BlockDirection::East.to_index(),
+        );
+        assert!(retracted);
+        assert_eq!(world.get_block(&head_pos), &Block::MOVING_PISTON);
+        assert_eq!(world.get_block(&pull_pos), &Block::AIR);
+        let moving = world.get_block_entity(&head_pos).and_then(|be| {
+            be.as_any()
+                .downcast_ref::<PistonBlockEntity>()
+                .map(|p| Block::from_state_id(p.pushed_block_state.id))
+        });
+        assert_eq!(moving, Some(&Block::GOLD_BLOCK));
+    }
+
+    #[tokio::test]
+    async fn sticky_piston_type_2_retract_spits_settled_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = test_support::world(&dir);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        Arc::make_mut(&mut *world.active_chunks.write().unwrap()).insert(Vector2::new(0, 0));
+
+        let piston_pos = BlockPos::new(2, 64, 2);
+        let head_pos = BlockPos::new(3, 64, 2);
+        let pull_pos = BlockPos::new(4, 64, 2);
+
+        world.set_block_state(
+            &piston_pos,
+            extended_sticky_piston_state(Facing::East),
+            BlockFlags::FORCE_STATE,
+        );
+        world.set_block_state(
+            &head_pos,
+            piston_head_state(Facing::East),
+            BlockFlags::FORCE_STATE,
+        );
+        world.set_block_state(
+            &pull_pos,
+            Block::GOLD_BLOCK.default_state.id,
+            BlockFlags::FORCE_STATE,
+        );
+
+        let retracted = PistonBlock::handle_synced_block_event(
+            &Block::STICKY_PISTON,
+            &world,
+            &piston_pos,
+            2,
+            BlockDirection::East.to_index(),
+        );
+        assert!(retracted);
+        assert_eq!(world.get_block(&head_pos), &Block::AIR);
+        assert_eq!(world.get_block(&pull_pos), &Block::GOLD_BLOCK);
+    }
+
+    #[tokio::test]
+    async fn sticky_piston_retract_while_extending_finishes_and_spits_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = test_support::world(&dir);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        Arc::make_mut(&mut *world.active_chunks.write().unwrap()).insert(Vector2::new(0, 0));
+
+        let piston_pos = BlockPos::new(2, 64, 2);
+        let head_pos = BlockPos::new(3, 64, 2);
+        let pull_pos = BlockPos::new(4, 64, 2);
+
+        world.set_block_state(
+            &piston_pos,
+            extended_sticky_piston_state(Facing::East),
+            BlockFlags::FORCE_STATE,
+        );
+        let mut moving_props = MovingPistonLikeProperties::default(&Block::MOVING_PISTON);
+        moving_props.facing = Facing::East;
+        moving_props.r#type = PistonType::Sticky;
+        let moving_state = moving_props.to_state_id(&Block::MOVING_PISTON);
+
+        world.set_block_state(&head_pos, moving_state, BlockFlags::FORCE_STATE);
+        world.add_block_entity(Arc::new(PistonBlockEntity::new(
+            head_pos,
+            pumpkin_data::BlockState::from_id(piston_head_state(Facing::East)),
+            BlockDirection::East,
+            true,
+            true,
+        )));
+
+        world.set_block_state(&pull_pos, moving_state, BlockFlags::FORCE_STATE);
+        let pulled_be = Arc::new(PistonBlockEntity::new(
+            pull_pos,
+            Block::GOLD_BLOCK.default_state,
+            BlockDirection::East,
+            true,
+            false,
+        ));
+        pulled_be.last_progress.store(0.0);
+        pulled_be
+            .last_ticked
+            .store(world.get_world_age(), Ordering::Relaxed);
+        world.add_block_entity(pulled_be);
+
+        // `try_move` queues type == 2 (drop) when extension is still in progress or same-tick.
+        try_move(&world, &Block::STICKY_PISTON, &piston_pos);
+        world.flush_synced_block_events();
+
+        assert_eq!(world.get_block(&head_pos), &Block::AIR);
+        assert_eq!(world.get_block(&pull_pos), &Block::GOLD_BLOCK);
     }
 }

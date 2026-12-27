@@ -4347,6 +4347,7 @@ impl Entity {
     /// Runs a resolved portal transition synchronously on `source_world`'s tick, like
     /// vanilla `handlePortal` -> `teleport`. A non-player changing world takes its
     /// passengers along (`teleportCrossDimension`); a player leaves them behind.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn complete_portal_teleport(
         source_world: &Arc<World>,
         entity_arc: &Arc<dyn EntityBase>,
@@ -4443,8 +4444,10 @@ impl Entity {
             return;
         };
 
-        if matches!(cause, TeleportCause::EndPortal | TeleportCause::EndGateway)
-            && entity_arc.get_player().is_none()
+        if matches!(
+            cause,
+            TeleportCause::NetherPortal | TeleportCause::EndPortal | TeleportCause::EndGateway
+        ) && entity_arc.get_player().is_none()
         {
             dest_world.place_portal_ticket(BlockPos::floored_v(position));
         }

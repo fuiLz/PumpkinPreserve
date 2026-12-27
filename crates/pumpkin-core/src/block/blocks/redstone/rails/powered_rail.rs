@@ -269,3 +269,125 @@ impl PoweredRailBlock {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use pumpkin_data::{Block, block_properties::RailShapeStraight};
+    use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
+    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+
+    use super::super::RailProperties;
+    use crate::entity::ai::test_support;
+
+    fn is_rail_powered(world: &crate::world::World, pos: &BlockPos) -> bool {
+        let state_id = world.get_block_state_id(pos);
+        RailProperties::new(state_id, &Block::POWERED_RAIL).is_powered()
+    }
+
+    /// MC-957: A line of powered rails fed by two overlapping power sources must keep rails within
+    /// 8 blocks of the remaining source powered when one source is removed, and turn them all off
+    /// when both sources are removed.
+    #[tokio::test]
+    async fn mc_957_powered_rail_multi_power_add_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = test_support::world(&dir);
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(0, 0), ChunkData::empty_sync(0, 0));
+        world
+            .level
+            .loaded_chunks
+            .insert(Vector2::new(1, 0), ChunkData::empty_sync(1, 0));
+
+        // Solid floor y=63 and 14 East-West powered rails at x=2..=15, y=64, z=4.
+        let mut rail_props = RailProperties::default(&Block::POWERED_RAIL);
+        rail_props.set_straight_shape(RailShapeStraight::EastWest);
+        rail_props.set_powered(false);
+        let unpowered_rail = rail_props.to_state_id(&Block::POWERED_RAIL);
+
+        for x in 2..=15 {
+            world.set_block_state(
+                &BlockPos::new(x, 63, 4),
+                Block::STONE.default_state.id,
+                BlockFlags::FORCE_STATE,
+            );
+            world.set_block_state(
+                &BlockPos::new(x, 64, 4),
+                unpowered_rail,
+                BlockFlags::FORCE_STATE,
+            );
+        }
+
+        let source_a = BlockPos::new(2, 64, 5); // powers x=2 (reaches x=2..=10)
+        let source_b = BlockPos::new(12, 64, 5); // powers x=12 (reaches x=4..=15)
+
+        // Add source A: rails 2..=10 powered, 11..=15 unpowered.
+        world.set_block_state(
+            &source_a,
+            Block::REDSTONE_BLOCK.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        world.flush_block_updates();
+        for x in 2..=10 {
+            assert!(
+                is_rail_powered(&world, &BlockPos::new(x, 64, 4)),
+                "rail at x={x} should be powered by source A"
+            );
+        }
+        for x in 11..=15 {
+            assert!(
+                !is_rail_powered(&world, &BlockPos::new(x, 64, 4)),
+                "rail at x={x} should be unpowered beyond 8 blocks from source A"
+            );
+        }
+
+        // Add source B: all rails 2..=15 powered (overlap on 4..=10).
+        world.set_block_state(
+            &source_b,
+            Block::REDSTONE_BLOCK.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        world.flush_block_updates();
+        for x in 2..=15 {
+            assert!(
+                is_rail_powered(&world, &BlockPos::new(x, 64, 4)),
+                "rail at x={x} should be powered with both sources A and B"
+            );
+        }
+
+        // Remove source A: rails 2..=3 must turn off, while 4..=15 MUST stay powered by source B.
+        world.set_block_state(
+            &source_a,
+            Block::AIR.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        world.flush_block_updates();
+        for x in 2..=3 {
+            assert!(
+                !is_rail_powered(&world, &BlockPos::new(x, 64, 4)),
+                "rail at x={x} should turn off after removing source A"
+            );
+        }
+        for x in 4..=15 {
+            assert!(
+                is_rail_powered(&world, &BlockPos::new(x, 64, 4)),
+                "rail at x={x} must remain powered by source B after removing source A (MC-957)"
+            );
+        }
+
+        // Remove source B: all rails 2..=15 must turn off.
+        world.set_block_state(
+            &source_b,
+            Block::AIR.default_state.id,
+            BlockFlags::NOTIFY_ALL,
+        );
+        world.flush_block_updates();
+        for x in 2..=15 {
+            assert!(
+                !is_rail_powered(&world, &BlockPos::new(x, 64, 4)),
+                "rail at x={x} should turn off after removing both sources"
+            );
+        }
+    }
+}
