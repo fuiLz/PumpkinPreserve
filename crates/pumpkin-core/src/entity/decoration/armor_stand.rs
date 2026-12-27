@@ -12,6 +12,7 @@ use pumpkin_data::{
     item::Item,
     sound::{Sound, SoundCategory},
     tag::{self, Taggable},
+    tracked_data,
 };
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
@@ -152,7 +153,38 @@ impl ArmorStandEntity {
             current & !(bit_field as u8)
         };
         self.armor_stand_flags.store(new_value, Ordering::Relaxed);
+        self.get_entity()
+            .set_synced_data(tracked_data::armor_stand::DATA_CLIENT_FLAGS, new_value);
         self.update_dimensions();
+    }
+
+    fn sync_pose_data(&self, packed: &PackedRotation) {
+        let entity = self.get_entity();
+        let to_vec = |angle: EulerAngle| Vector3::new(angle.pitch, angle.yaw, angle.roll);
+        entity.set_synced_data(
+            tracked_data::armor_stand::DATA_HEAD_POSE,
+            to_vec(packed.head),
+        );
+        entity.set_synced_data(
+            tracked_data::armor_stand::DATA_BODY_POSE,
+            to_vec(packed.body),
+        );
+        entity.set_synced_data(
+            tracked_data::armor_stand::DATA_LEFT_ARM_POSE,
+            to_vec(packed.left_arm),
+        );
+        entity.set_synced_data(
+            tracked_data::armor_stand::DATA_RIGHT_ARM_POSE,
+            to_vec(packed.right_arm),
+        );
+        entity.set_synced_data(
+            tracked_data::armor_stand::DATA_LEFT_LEG_POSE,
+            to_vec(packed.left_leg),
+        );
+        entity.set_synced_data(
+            tracked_data::armor_stand::DATA_RIGHT_LEG_POSE,
+            to_vec(packed.right_leg),
+        );
     }
 
     /// Vanilla `ArmorStand.getDefaultDimensions`: a marker has no size, a small stand half.
@@ -204,6 +236,7 @@ impl ArmorStandEntity {
 
     pub fn unpack_rotation(&self, packed: &PackedRotation) {
         self.rotation.store(packed.to_owned());
+        self.sync_pose_data(packed);
     }
 
     fn break_and_drop_items(&self) {
@@ -217,10 +250,11 @@ impl ArmorStandEntity {
             .load()
             .drop_stack(&entity.block_pos.load(), armor_stand_item);
 
-        Self::on_break(entity);
+        self.on_break();
     }
 
-    fn on_break(entity: &Entity) {
+    fn on_break(&self) {
+        let entity = self.get_entity();
         let world = entity.world.load();
         world.play_sound(
             Sound::EntityArmorStandBreak,
@@ -228,7 +262,31 @@ impl ArmorStandEntity {
             &entity.pos.load(),
         );
 
-        // TODO: Implement equipment slots and make them drop all of their stored items.
+        let mut drops = Vec::new();
+        {
+            let mut equipment = self
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for slot in [
+                EquipmentSlot::MAIN_HAND,
+                EquipmentSlot::OFF_HAND,
+                EquipmentSlot::FEET,
+                EquipmentSlot::LEGS,
+                EquipmentSlot::CHEST,
+                EquipmentSlot::HEAD,
+            ] {
+                let stack = equipment.put(&slot, ItemStack::EMPTY.clone());
+                if !stack.is_empty() {
+                    drops.push(stack);
+                }
+            }
+        }
+        let drop_pos = entity.block_pos.load();
+        for stack in drops {
+            world.drop_stack(&drop_pos, stack);
+        }
     }
 
     /// Spawns break particles at the armor stand's position.
@@ -316,11 +374,9 @@ impl EntityBase for ArmorStandEntity {
             self.disabled_slots.store(disabled_slots, Ordering::Relaxed);
         }
 
-        if let Some(no_base_plate) = nbt.get_bool("NoBasePlate") {
-            if !no_base_plate {
-                flags |= ArmorStandFlags::HideBasePlate as u8;
-            }
-        } else {
+        if let Some(no_base_plate) = nbt.get_bool("NoBasePlate")
+            && no_base_plate
+        {
             flags |= ArmorStandFlags::HideBasePlate as u8;
         }
 
@@ -331,12 +387,22 @@ impl EntityBase for ArmorStandEntity {
         }
 
         self.armor_stand_flags.store(flags, Ordering::Relaxed);
+        self.get_entity()
+            .set_synced_data(tracked_data::armor_stand::DATA_CLIENT_FLAGS, flags);
         self.update_dimensions();
 
         if let Some(pose_tag) = nbt.get("Pose") {
             let packed: PackedRotation = pose_tag.clone().into();
             self.unpack_rotation(&packed);
         }
+    }
+
+    fn init_data_tracker(&self) {
+        let flags = self.armor_stand_flags.load(Ordering::Relaxed);
+        self.get_entity()
+            .set_synced_data(tracked_data::armor_stand::DATA_CLIENT_FLAGS, flags);
+        let packed = self.pack_rotation();
+        self.sync_pose_data(&packed);
     }
 
     fn get_entity(&self) -> &Entity {
@@ -397,7 +463,7 @@ impl EntityBase for ArmorStandEntity {
         }
 
         if damage_type.has_tag(&tag::DamageType::MINECRAFT_IS_EXPLOSION) {
-            Self::on_break(entity);
+            self.on_break();
             super::kill_with_damage(self, &self.last_damage, cause);
             return false;
         }
@@ -481,4 +547,211 @@ pub enum ArmorStandFlags {
     HideBasePlate = 8,
     /// Marker Flag
     Marker = 16,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ai::test_support::world;
+    use crate::entity::item::ItemEntity;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn no_base_plate_nbt_round_trip() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let stand = ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        ));
+        assert!(stand.should_show_base_plate());
+
+        // Missing NoBasePlate defaults to showing the base plate.
+        stand.read_custom_nbt(&NbtCompound::new());
+        assert!(stand.should_show_base_plate());
+
+        // NoBasePlate = true hides the base plate and round-trips.
+        stand.set_hide_base_plate(true);
+        assert!(!stand.should_show_base_plate());
+        let mut nbt = NbtCompound::new();
+        stand.write_custom_nbt(&mut nbt);
+        assert_eq!(nbt.get_bool("NoBasePlate"), Some(true));
+
+        let restored = ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        ));
+        restored.read_custom_nbt(&nbt);
+        assert!(!restored.should_show_base_plate());
+
+        // NoBasePlate = false shows the base plate and round-trips.
+        restored.set_hide_base_plate(false);
+        let mut nbt_visible = NbtCompound::new();
+        restored.write_custom_nbt(&mut nbt_visible);
+        assert_eq!(nbt_visible.get_bool("NoBasePlate"), Some(false));
+
+        let restored_visible = ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        ));
+        restored_visible.read_custom_nbt(&nbt_visible);
+        assert!(restored_visible.should_show_base_plate());
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn init_data_tracker_populates_flags_and_poses() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let stand = ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        ));
+        stand.set_small(true);
+        stand.set_show_arms(true);
+        stand.unpack_rotation(&PackedRotation {
+            head: EulerAngle::new(10.0, 20.0, 30.0),
+            ..PackedRotation::default()
+        });
+        stand.init_data_tracker();
+
+        let bytes = stand
+            .get_entity()
+            .synched_data
+            .get_non_default_values_for_version(
+                &pumpkin_util::version::JavaMinecraftVersion::V_26_4,
+            )
+            .ok_or("expected non-default armor stand tracked data")?;
+
+        // Parse serialized metadata entries: [index: u8, type_id: u8, payload...], terminated by 0xFF.
+        let mut cursor = 0usize;
+        let mut seen_ids = Vec::new();
+        let mut client_flags = None;
+        let mut head_pose = None;
+        while cursor < bytes.len() && bytes[cursor] != 0xFF {
+            let id = bytes[cursor];
+            cursor += 1;
+            let type_id = bytes[cursor];
+            cursor += 1;
+            seen_ids.push(id);
+            if id == tracked_data::armor_stand::DATA_CLIENT_FLAGS.id.0 {
+                assert_eq!(type_id, 0); // MetaDataType::BYTE
+                client_flags = Some(bytes[cursor]);
+                cursor += 1;
+            } else {
+                // MetaDataType::ROTATIONS: three big-endian f32 values.
+                let x = f32::from_be_bytes([
+                    bytes[cursor],
+                    bytes[cursor + 1],
+                    bytes[cursor + 2],
+                    bytes[cursor + 3],
+                ]);
+                let y = f32::from_be_bytes([
+                    bytes[cursor + 4],
+                    bytes[cursor + 5],
+                    bytes[cursor + 6],
+                    bytes[cursor + 7],
+                ]);
+                let z = f32::from_be_bytes([
+                    bytes[cursor + 8],
+                    bytes[cursor + 9],
+                    bytes[cursor + 10],
+                    bytes[cursor + 11],
+                ]);
+                cursor += 12;
+                if id == tracked_data::armor_stand::DATA_HEAD_POSE.id.0 {
+                    head_pose = Some((x, y, z));
+                }
+            }
+        }
+        assert_eq!(
+            client_flags,
+            Some(ArmorStandFlags::Small as u8 | ArmorStandFlags::ShowArms as u8)
+        );
+        assert_eq!(head_pose, Some((10.0, 20.0, 30.0)));
+        for expected in [
+            tracked_data::armor_stand::DATA_CLIENT_FLAGS.id.0,
+            tracked_data::armor_stand::DATA_HEAD_POSE.id.0,
+            tracked_data::armor_stand::DATA_BODY_POSE.id.0,
+            tracked_data::armor_stand::DATA_LEFT_ARM_POSE.id.0,
+            tracked_data::armor_stand::DATA_RIGHT_ARM_POSE.id.0,
+            tracked_data::armor_stand::DATA_LEFT_LEG_POSE.id.0,
+            tracked_data::armor_stand::DATA_RIGHT_LEG_POSE.id.0,
+        ] {
+            assert!(
+                seen_ids.contains(&expected),
+                "missing armor stand tracked data id {expected}"
+            );
+        }
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn breaking_armor_stand_drops_equipped_items_and_clears_slots() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let stand = ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        ));
+        stand
+            .living_entity
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(
+                &EquipmentSlot::HEAD,
+                ItemStack::new(1, &Item::DIAMOND_HELMET),
+            );
+        stand
+            .living_entity
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(
+                &EquipmentSlot::MAIN_HAND,
+                ItemStack::new(1, &Item::IRON_SWORD),
+            );
+
+        stand.break_and_drop_items();
+
+        assert!(
+            stand
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+
+        let dropped_items: Vec<&'static Item> = world
+            .entities
+            .load_full()
+            .iter()
+            .filter_map(|e| e.cast_any().downcast_ref::<ItemEntity>())
+            .map(|item| {
+                item.get_item_stack()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .item
+            })
+            .collect();
+        assert!(dropped_items.contains(&&Item::ARMOR_STAND));
+        assert!(dropped_items.contains(&&Item::DIAMOND_HELMET));
+        assert!(dropped_items.contains(&&Item::IRON_SWORD));
+        assert_eq!(dropped_items.len(), 3);
+
+        world.level.shutdown().await;
+        Ok(())
+    }
 }

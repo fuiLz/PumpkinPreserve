@@ -1721,6 +1721,10 @@ impl Mob for VillagerEntity {
             self.last_gossip_decay_time
                 .store(last_decay, Ordering::Relaxed);
         }
+        if let Some(last_share) = nbt.get_long("LastGossipShare") {
+            self.last_gossip_share_time
+                .store(last_share, Ordering::Relaxed);
+        }
 
         if let Some(offers_compound) = nbt.get_compound("Offers")
             && let Some(recipes) = offers_compound.get_list("Recipes")
@@ -2222,5 +2226,37 @@ mod tests {
             assert!((5..=19).contains(&additional_price));
             assert!(!enchantments.enchantment.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn last_gossip_share_nbt_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        let villager = VillagerEntity::new(Entity::new(
+            world.clone(),
+            pumpkin_util::math::vector3::Vector3::new(0.5, 64.0, 0.5),
+            &pumpkin_data::entity::EntityType::VILLAGER,
+        ));
+        villager
+            .last_gossip_share_time
+            .store(12_345, Ordering::Relaxed);
+
+        let mut nbt = NbtCompound::new();
+        villager.mob_write_nbt(&mut nbt);
+        assert_eq!(nbt.get_long("LastGossipShare"), Some(12_345));
+
+        let restored = VillagerEntity::new(Entity::new(
+            world.clone(),
+            pumpkin_util::math::vector3::Vector3::new(0.5, 64.0, 0.5),
+            &pumpkin_data::entity::EntityType::VILLAGER,
+        ));
+        restored.mob_read_nbt(&nbt);
+        assert_eq!(
+            restored.last_gossip_share_time.load(Ordering::Relaxed),
+            12_345
+        );
+
+        world.level.shutdown().await;
+        Ok(())
     }
 }

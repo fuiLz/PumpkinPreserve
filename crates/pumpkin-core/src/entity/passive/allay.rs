@@ -104,6 +104,18 @@ impl AllayEntity {
         self.duplication_cooldown.load(Ordering::Relaxed) == 0
     }
 
+    #[must_use]
+    pub fn liked_player(&self) -> Option<uuid::Uuid> {
+        self.mob_entity
+            .with_brain(self, |brain| brain.get(types::LIKED_PLAYER).copied())
+    }
+
+    pub fn set_liked_player(&self, player: Option<uuid::Uuid>) {
+        self.mob_entity.with_brain(self, |brain| {
+            brain.set_optional(types::LIKED_PLAYER, player);
+        });
+    }
+
     fn set_duplication_cooldown(&self, ticks: i64) {
         let previous = self.duplication_cooldown.swap(ticks, Ordering::Relaxed);
         if (previous == 0) != (ticks == 0) {
@@ -692,6 +704,52 @@ mod tests {
         restored.set_duplication_cooldown(1);
         restored.post_tick();
         assert!(restored.can_duplicate());
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn liked_player_uuid_persists_through_brain_nbt_round_trip() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let allay = AllayEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ALLAY,
+        ));
+        let player_uuid = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+        allay.set_liked_player(Some(player_uuid));
+        assert_eq!(allay.liked_player(), Some(player_uuid));
+
+        let mut nbt = NbtCompound::new();
+        allay.write_nbt(&mut nbt);
+
+        let memories = nbt
+            .get_compound("Brain")
+            .and_then(|brain| brain.get_compound("memories"))
+            .ok_or("missing Brain.memories compound")?;
+        assert!(memories.get_compound("minecraft:liked_player").is_some());
+
+        let restored = AllayEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(1.5, 64.0, 0.5),
+            &EntityType::ALLAY,
+        ));
+        restored.read_nbt_non_mut(&nbt);
+        assert_eq!(restored.liked_player(), Some(player_uuid));
+
+        // Clearing liked player removes it on subsequent save/load.
+        restored.set_liked_player(None);
+        let mut cleared_nbt = NbtCompound::new();
+        restored.write_nbt(&mut cleared_nbt);
+        let cleared = AllayEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(2.5, 64.0, 0.5),
+            &EntityType::ALLAY,
+        ));
+        cleared.read_nbt_non_mut(&cleared_nbt);
+        assert_eq!(cleared.liked_player(), None);
+
         world.level.shutdown().await;
         Ok(())
     }
