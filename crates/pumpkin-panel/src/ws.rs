@@ -63,7 +63,7 @@ pub async fn handle_console_socket(socket: WebSocket, state: Arc<PanelState>) {
                             pumpkin_core::execute_console_command(&server, trimmed.to_string()).await;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(_)) => {}
                 }
             }

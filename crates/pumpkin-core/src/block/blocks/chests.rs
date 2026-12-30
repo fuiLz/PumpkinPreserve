@@ -221,18 +221,19 @@ pub(crate) fn unpack_loot_table(
 }
 
 type LootContainerKey = (usize, BlockPos);
+type InFlightUnpackSignal = Arc<(Mutex<bool>, Condvar)>;
+type InFlightUnpackMap = HashMap<LootContainerKey, InFlightUnpackSignal>;
 
 static IN_FLIGHT_UNPACK_COUNT: AtomicUsize = AtomicUsize::new(0);
-static IN_FLIGHT_UNPACKS: OnceLock<Mutex<HashMap<LootContainerKey, Arc<(Mutex<bool>, Condvar)>>>> =
-    OnceLock::new();
+static IN_FLIGHT_UNPACKS: OnceLock<Mutex<InFlightUnpackMap>> = OnceLock::new();
 
-fn in_flight_unpacks() -> &'static Mutex<HashMap<LootContainerKey, Arc<(Mutex<bool>, Condvar)>>> {
+fn in_flight_unpacks() -> &'static Mutex<InFlightUnpackMap> {
     IN_FLIGHT_UNPACKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 struct InFlightUnpackGuard {
     key: LootContainerKey,
-    done: Arc<(Mutex<bool>, Condvar)>,
+    done: InFlightUnpackSignal,
 }
 
 impl Drop for InFlightUnpackGuard {
@@ -242,15 +243,14 @@ impl Drop for InFlightUnpackGuard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.remove(&self.key);
-            IN_FLIGHT_UNPACK_COUNT.fetch_sub(1, Ordering::Release);
-        }
+            IN_FLIGHT_UNPACK_COUNT.fetch_sub(1, Ordering::Release)
+        };
         let (done_lock, cvar) = &*self.done;
-        {
-            let mut done = done_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *done = true;
-        }
+        let mut done = done_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *done = true;
+        drop(done);
         cvar.notify_all();
     }
 }

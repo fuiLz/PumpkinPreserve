@@ -67,6 +67,7 @@ pub mod telemetry;
 #[cfg(test)]
 mod test_support;
 pub mod update_checker;
+pub mod updater;
 pub mod world;
 
 pub const GIT_HASH: &str = env!("GIT_HASH");

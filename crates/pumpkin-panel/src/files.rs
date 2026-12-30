@@ -61,6 +61,18 @@ pub fn resolve_sandboxed_path(root: &Path, rel: &str) -> Result<PathBuf, String>
     Ok(joined)
 }
 
+/// Resolves a user-supplied relative path inside `root` and rejects the server root itself.
+pub fn resolve_sandboxed_non_root_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve server root: {e}"))?;
+    let resolved = resolve_sandboxed_path(root, rel)?;
+    if resolved == canonical_root {
+        return Err("Deleting the server root directory is not allowed".to_string());
+    }
+    Ok(resolved)
+}
+
 pub fn list_directory(root: &Path, rel: &str) -> Result<Vec<FileEntry>, String> {
     let dir = resolve_sandboxed_path(root, rel)?;
     if !dir.is_dir() {
@@ -236,6 +248,23 @@ mod tests {
         assert!(resolve_sandboxed_path(dir.path(), "sub/../../outside.txt").is_err());
         #[cfg(windows)]
         assert!(resolve_sandboxed_path(dir.path(), "C:\\Windows\\win.ini").is_err());
+    }
+
+    #[test]
+    fn sandbox_non_root_rejects_root_aliases_and_allows_subpaths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ok.txt"), "hello").unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+
+        for alias in ["", "   ", ".", "/", "./", "///", "\\", "/./"] {
+            assert!(
+                resolve_sandboxed_non_root_path(dir.path(), alias).is_err(),
+                "expected root alias '{alias}' to be rejected"
+            );
+        }
+
+        assert!(resolve_sandboxed_non_root_path(dir.path(), "ok.txt").is_ok());
+        assert!(resolve_sandboxed_non_root_path(dir.path(), "sub/nested.txt").is_ok());
     }
 
     #[test]

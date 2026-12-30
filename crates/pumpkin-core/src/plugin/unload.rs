@@ -400,6 +400,7 @@ impl PluginManager {
 
         // Closed first: the owner can't add a loader the children snapshot misses
         context.close();
+        self.scheduler.cancel_plugin_tasks(name);
         let children_unloading = !self.unload_children(name).await;
         let owner = self.loader_owner(&loader).await;
         let mut registrations = self.take_registrations(name).await;
@@ -427,6 +428,7 @@ impl PluginManager {
         }
         // Last sweep: the plugin's own tasks can't register past it
         context.seal();
+        self.scheduler.cancel_plugin_tasks(name);
         context.unregister_commands();
         context.unregister_permissions();
         context.unregister_worldgen_overlays();
@@ -446,6 +448,20 @@ impl PluginManager {
             .and_then(|p| p.loader_data.take());
         let unloaded = match loader_data {
             Some(data) => {
+                // Ensure no scheduled tick callback owned by this plugin is still executing
+                // before unloading its native library.
+                if tokio::time::timeout(HANDLER_DRAIN_TIMEOUT, async {
+                    while self.scheduler.has_in_flight_tasks(name) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .is_err()
+                {
+                    warn!(
+                        "Plugin {name} still has scheduled tick tasks in flight after {HANDLER_DRAIN_TIMEOUT:?}"
+                    );
+                }
                 let commands = context.has_commands();
                 release_library(
                     name,

@@ -13,6 +13,7 @@ use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile,
 use crate::plugin::PluginManager;
 use crate::plugin::loader::PluginLoader;
 use crate::plugin::player::player_login::PlayerLoginEvent;
+use crate::plugin::player::player_pre_login::PlayerPreLoginEvent;
 use crate::plugin::server::server_broadcast::ServerBroadcastEvent;
 use crate::server::tick_rate_manager::ServerTickRateManager;
 use crate::world::WorldPortal;
@@ -1219,12 +1220,43 @@ impl Server {
         Some((self.get_world_from_dimension(dimension), Some(data)))
     }
 
+    fn fire_pre_login_event(
+        self: &Arc<Self>,
+        player_name: String,
+        player_uuid: uuid::Uuid,
+        ip_address: std::net::SocketAddr,
+    ) -> Option<TextComponent> {
+        let mut pre_login_cancelled = None;
+        send_cancellable_blocking! {{
+            self;
+            &mut PlayerPreLoginEvent {
+                player_name,
+                player_uuid,
+                ip_address,
+                kick_message: TextComponent::text("You have been kicked from the server"),
+                cancelled: false,
+            };
+            'after: {}
+            'cancelled: {
+                pre_login_cancelled = Some(event.kick_message);
+            }
+        }}
+        pre_login_cancelled
+    }
+
     pub fn add_player(
         self: &Arc<Self>,
         client: Arc<ClientPlatform>,
         profile: GameProfile,
         config: Option<PlayerConfig>,
     ) -> Option<(Arc<Player>, Arc<World>)> {
+        if let Some(kick_message) =
+            self.fire_pre_login_event(profile.name.clone(), profile.id, client.address())
+        {
+            client.try_kick(DisconnectReason::Kicked, &kick_message);
+            return None;
+        }
+
         let gamemode = self
             .defaultgamemode
             .lock()
@@ -1402,6 +1434,13 @@ impl Server {
         } else {
             uuid::Uuid::new_v4()
         };
+        let client = Arc::new(ClientPlatform::simulated_player(persistent));
+        if self
+            .fire_pre_login_event(name.to_string(), id, client.address())
+            .is_some()
+        {
+            return Err("Simulated player login was cancelled".to_string());
+        }
         let profile = GameProfile {
             id,
             name: name.to_string(),
@@ -1412,13 +1451,7 @@ impl Server {
             server_listing: false,
             ..PlayerConfig::default()
         };
-        let mut player = Player::new(
-            Arc::new(ClientPlatform::simulated_player(persistent)),
-            profile,
-            config.clone(),
-            world,
-            gamemode,
-        );
+        let mut player = Player::new(client, profile, config.clone(), world, gamemode);
         if persistent {
             let server = self.clone();
             player = self

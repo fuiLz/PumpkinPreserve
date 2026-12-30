@@ -95,6 +95,7 @@ mod title;
 mod tps;
 mod transfer;
 mod trigger;
+mod update;
 mod waypoint;
 mod weather;
 mod whitelist;
@@ -203,6 +204,7 @@ pub fn default_dispatcher(
     pardon::register(&mut dispatcher, registry);
     pardonip::register(&mut dispatcher, registry);
     whitelist::register(&mut dispatcher, registry);
+    update::register(&mut dispatcher, registry);
 
     apply_command_overrides(&mut dispatcher, registry, commands_config);
 

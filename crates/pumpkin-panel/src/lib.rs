@@ -318,7 +318,13 @@ async fn api_auth_login(
     resp
 }
 
-async fn api_auth_logout() -> Response {
+async fn api_auth_logout(State(state): State<Arc<PanelState>>, headers: HeaderMap) -> Response {
+    if !state.auth.validate_host_and_origin(&headers, true) {
+        return json_status(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "Invalid Host or Origin header" }),
+        );
+    }
     let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
     let mut resp = json_ok(&json!({ "ok": true }));
     if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -609,13 +615,7 @@ async fn api_files_delete(
         return resp;
     }
     let path = query_param(raw.as_deref(), "path");
-    if path.trim().is_empty() {
-        return json_status(
-            StatusCode::BAD_REQUEST,
-            &json!({ "error": "Deleting the server root directory is not allowed" }),
-        );
-    }
-    match files::resolve_sandboxed_path(&state.server_root, &path)
+    match files::resolve_sandboxed_non_root_path(&state.server_root, &path)
         .and_then(|p| files::delete_path_no_follow(&p))
     {
         Ok(()) => json_ok(&json!({ "ok": true })),

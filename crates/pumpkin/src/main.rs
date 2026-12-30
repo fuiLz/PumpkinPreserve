@@ -71,6 +71,12 @@ async fn main() {
                 exit(1);
             }
         }
+        StartupCommand::CheckUpdate(options) => {
+            exit(dedicated_server::run_check_update_cli(options).await);
+        }
+        StartupCommand::Update(options) => {
+            exit(dedicated_server::run_update_cli(options).await);
+        }
     }
 }
 

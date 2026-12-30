@@ -15,6 +15,7 @@ const SESSION_TTL_SECS: u64 = 12 * 60 * 60;
 const PBKDF2_ITERATIONS: u32 = 100_000;
 const MAX_FAILED_ATTEMPTS: u32 = 8;
 const LOCKOUT_DURATION: Duration = Duration::from_secs(60);
+const MAX_RATE_LIMIT_ENTRIES: usize = 4096;
 
 struct RateLimitEntry {
     failures: u32,
@@ -92,16 +93,23 @@ impl AuthManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
+        map.retain(|_, entry| {
+            now.saturating_duration_since(entry.window_start) < LOCKOUT_DURATION
+        });
+        if !map.contains_key(&ip)
+            && map.len() >= MAX_RATE_LIMIT_ENTRIES
+            && let Some(oldest_ip) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.window_start)
+                .map(|(addr, _)| *addr)
+        {
+            map.remove(&oldest_ip);
+        }
         let entry = map.entry(ip).or_insert(RateLimitEntry {
             failures: 0,
             window_start: now,
         });
-        if entry.window_start.elapsed() >= LOCKOUT_DURATION {
-            entry.failures = 1;
-            entry.window_start = now;
-        } else {
-            entry.failures = entry.failures.saturating_add(1);
-        }
+        entry.failures = entry.failures.saturating_add(1);
     }
 
     pub fn clear_failures(&self, ip: IpAddr) {
@@ -187,7 +195,7 @@ impl AuthManager {
         false
     }
 
-    /// Guards against DNS rebinding and cross-site requests by checking `Host` and `Origin`.
+    /// Guards against DNS rebinding and cross-site requests by checking `Host`, `Origin`, and `Referer`.
     #[must_use]
     pub fn validate_host_and_origin(&self, headers: &HeaderMap, is_mutating: bool) -> bool {
         let host_header = headers
@@ -203,32 +211,36 @@ impl AuthManager {
                 return false;
             }
         }
-        if is_mutating
-            && let Some(origin) = headers
-                .get(axum::http::header::ORIGIN)
-                .and_then(|v| v.to_str().ok())
-        {
-            let origin_host = origin
-                .strip_prefix("http://")
-                .or_else(|| origin.strip_prefix("https://"))
-                .map_or("", strip_port);
-            if !self.allow_remote && !is_loopback_host(origin_host) {
-                return false;
-            }
-            if self.allow_remote {
-                if origin_host.is_empty() {
+        if is_mutating {
+            if let Some(origin_val) = headers.get(axum::http::header::ORIGIN) {
+                let origin_host = origin_val.to_str().ok().map_or("", extract_url_host);
+                if !self.is_allowed_source_host(origin_host, host_header) {
                     return false;
                 }
-                let Some(host_only) = host_header else {
+            } else if headers.contains_key(axum::http::header::COOKIE)
+                && !headers.contains_key(axum::http::header::AUTHORIZATION)
+            {
+                let Some(referer_val) = headers.get(axum::http::header::REFERER) else {
                     return false;
                 };
-                if !origin_host.eq_ignore_ascii_case(host_only) {
+                let referer_host = referer_val.to_str().ok().map_or("", extract_url_host);
+                if !self.is_allowed_source_host(referer_host, host_header) {
                     return false;
                 }
             }
         }
         let _ = self.bind_addr;
         true
+    }
+
+    fn is_allowed_source_host(&self, source_host: &str, host_header: Option<&str>) -> bool {
+        if !self.allow_remote {
+            return is_loopback_host(source_host);
+        }
+        if source_host.is_empty() {
+            return false;
+        }
+        host_header.is_some_and(|host_only| source_host.eq_ignore_ascii_case(host_only))
     }
 
     fn sign(&self, msg: &[u8]) -> [u8; 32] {
@@ -241,6 +253,23 @@ impl AuthManager {
         out.copy_from_slice(&result);
         out
     }
+}
+
+fn extract_url_host(url: &str) -> &str {
+    let Some(after_scheme) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return "";
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.contains('@') {
+        return "";
+    }
+    strip_port(authority)
 }
 
 fn strip_port(host: &str) -> &str {
@@ -423,5 +452,123 @@ mod tests {
             HeaderValue::from_static("https://panel.example.com"),
         );
         assert!(!auth.validate_host_and_origin(&headers, true));
+    }
+
+    #[test]
+    fn rate_limits_prunes_expired_and_bounds_size() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25590);
+        let auth = AuthManager::new("tok".into(), String::new(), addr, false);
+
+        let expired_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        {
+            let mut map = auth
+                .rate_limits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(old_time) = Instant::now().checked_sub(LOCKOUT_DURATION + Duration::from_secs(5))
+            {
+                map.insert(
+                    expired_ip,
+                    RateLimitEntry {
+                        failures: MAX_FAILED_ATTEMPTS,
+                        window_start: old_time,
+                    },
+                );
+            }
+        }
+
+        auth.record_failure(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
+        let map = auth
+            .rate_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!map.contains_key(&expired_ip));
+        drop(map);
+
+        let total = u32::try_from(MAX_RATE_LIMIT_ENTRIES).unwrap() + 32;
+        for i in 0..total {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + i));
+            auth.record_failure(ip);
+        }
+
+        let len = auth
+            .rate_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert_eq!(len, MAX_RATE_LIMIT_ENTRIES);
+    }
+
+    #[test]
+    fn cookie_mutating_requires_origin_or_referer_but_bearer_does_not() {
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25590);
+        let local_auth = AuthManager::new("tok".into(), String::new(), local_addr, false);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:25590"),
+        );
+        headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_static("pumpkin_panel_session=abc.def"),
+        );
+        assert!(!local_auth.validate_host_and_origin(&headers, true));
+        assert!(local_auth.validate_host_and_origin(&headers, false));
+
+        headers.insert(
+            axum::http::header::REFERER,
+            HeaderValue::from_static("http://127.0.0.1:25590/dashboard"),
+        );
+        assert!(local_auth.validate_host_and_origin(&headers, true));
+
+        headers.insert(
+            axum::http::header::REFERER,
+            HeaderValue::from_static("https://evil.example/csrf"),
+        );
+        assert!(!local_auth.validate_host_and_origin(&headers, true));
+
+        headers.remove(axum::http::header::REFERER);
+        headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:25590"),
+        );
+        assert!(local_auth.validate_host_and_origin(&headers, true));
+
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:25590"),
+        );
+        bearer_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok"),
+        );
+        assert!(local_auth.validate_host_and_origin(&bearer_headers, true));
+
+        bearer_headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!local_auth.validate_host_and_origin(&bearer_headers, true));
+
+        let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 25590);
+        let remote_auth = AuthManager::new("tok".into(), String::new(), remote_addr, true);
+        let mut remote_headers = HeaderMap::new();
+        remote_headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("panel.example.com:25590"),
+        );
+        remote_headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_static("pumpkin_panel_session=abc.def"),
+        );
+        assert!(!remote_auth.validate_host_and_origin(&remote_headers, true));
+
+        remote_headers.insert(
+            axum::http::header::REFERER,
+            HeaderValue::from_static("https://panel.example.com:25590/settings"),
+        );
+        assert!(remote_auth.validate_host_and_origin(&remote_headers, true));
     }
 }

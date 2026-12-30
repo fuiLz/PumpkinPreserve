@@ -7,6 +7,7 @@ let ws = null;
 let wsReconnectTimer = null;
 let wsRetryDelay = 2000;
 let wsStatusKey = 'status_running';
+let metricsTimer = null;
 
 const I18N = {
   en: {
@@ -327,7 +328,8 @@ async function boot() {
   if (status.is_subserver) $('subserver-banner').classList.remove('hidden');
   connectConsole();
   pollMetrics();
-  setInterval(pollMetrics, 2000);
+  clearInterval(metricsTimer);
+  metricsTimer = setInterval(pollMetrics, 2000);
   loadPlayers();
   loadConfig();
   loadFiles('');

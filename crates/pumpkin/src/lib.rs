@@ -7,6 +7,32 @@ use clap::Parser;
 pub enum StartupCommand {
     DedicatedServer(DedicatedServerOptions),
     GameTestServer(GameTestOptions),
+    CheckUpdate(UpdateCliOptions),
+    Update(UpdateCliOptions),
+}
+
+/// Options for the `check-update` and `update` CLI subcommands.
+#[derive(Debug, Eq, Parser, PartialEq, Clone, Default)]
+#[command(name = "pumpkin")]
+pub struct UpdateCliOptions {
+    /// Specific release tag to download (defaults to latest).
+    #[arg(long)]
+    pub version: Option<String>,
+    /// Override GitHub repository (`owner/repo`).
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Optional download mirror URL prefix.
+    #[arg(long)]
+    pub mirror: Option<String>,
+    /// Stage the update only without replacing the binary immediately.
+    #[arg(long = "stage-only")]
+    pub stage_only: bool,
+    /// Apply an already-staged update if present (or download and apply the latest release).
+    #[arg(long)]
+    pub apply: bool,
+    /// Run non-interactively without confirmation prompts.
+    #[arg(long, short = 'y')]
+    pub yes: bool,
 }
 
 /// Holds the options for a `GameTest` server run.
@@ -57,6 +83,12 @@ pub struct DedicatedServerOptions {
     pub init_settings: bool,
     #[arg(long = "force-upgrade", alias = "forceUpgrade")]
     pub force_upgrade: bool,
+    /// Run the interactive first-time setup wizard (or apply non-interactive flags) and exit.
+    #[arg(long = "setup", alias = "install")]
+    pub setup: bool,
+    /// Accept defaults and never block on interactive prompts.
+    #[arg(long = "yes", short = 'y')]
+    pub yes: bool,
     /// Internal option used during self-restart to wait briefly for the previous PID to exit.
     #[arg(long = "wait-pid", hide = true)]
     pub wait_pid: Option<u32>,
@@ -79,7 +111,14 @@ fn parse_dedicated_args(
                     known.extend(args.next_if(|value| !value.starts_with('-')));
                 }
             }
-            "--init-settings" | "--initSettings" | "--force-upgrade" | "--forceUpgrade" => {
+            "--init-settings"
+            | "--initSettings"
+            | "--force-upgrade"
+            | "--forceUpgrade"
+            | "--setup"
+            | "--install"
+            | "--yes"
+            | "-y" => {
                 known.push(arg);
             }
             _ => warn_unknown(&arg),
@@ -88,13 +127,28 @@ fn parse_dedicated_args(
     DedicatedServerOptions::try_parse_from(known)
 }
 
-/// Selects `GameTest` mode when `--tests` is present and parses its options.
+/// Selects `check-update`, `update`, `GameTest` mode, or dedicated server startup.
 /// Unknown dedicated server arguments are reported through `warn_unknown`.
 pub fn parse_startup_command(
     args: impl IntoIterator<Item = String>,
     warn_unknown: impl FnMut(&str),
 ) -> Result<StartupCommand, clap::Error> {
     let args: Vec<String> = args.into_iter().collect();
+    if let Some(first) = args.first().map(String::as_str) {
+        if matches!(first, "check-update" | "--check-update") {
+            let options = UpdateCliOptions::try_parse_from(
+                std::iter::once("pumpkin".to_string()).chain(args.into_iter().skip(1)),
+            )?;
+            return Ok(StartupCommand::CheckUpdate(options));
+        }
+        if matches!(first, "update" | "--update") {
+            let options = UpdateCliOptions::try_parse_from(
+                std::iter::once("pumpkin".to_string()).chain(args.into_iter().skip(1)),
+            )?;
+            return Ok(StartupCommand::Update(options));
+        }
+    }
+
     if !args.iter().any(|arg| {
         arg == "--tests" || arg.starts_with("--tests=") || matches!(arg.as_str(), "-h" | "--help")
     }) {
@@ -165,5 +219,76 @@ mod tests {
                 })) if path == Path::new(expected)
             ));
         }
+    }
+
+    #[test]
+    fn parses_check_update_and_update_cli_commands() {
+        let check = parse_startup_command(
+            [
+                "check-update",
+                "--repo",
+                "custom/repo",
+                "--mirror",
+                "https://mirror.example",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+            |_| {},
+        );
+        assert!(matches!(
+            check,
+            Ok(StartupCommand::CheckUpdate(opts))
+                if opts.repo.as_deref() == Some("custom/repo")
+                    && opts.mirror.as_deref() == Some("https://mirror.example")
+        ));
+
+        let update = parse_startup_command(
+            [
+                "update",
+                "--version",
+                "v0.4.0",
+                "--stage-only",
+                "--yes",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+            |_| {},
+        );
+        assert!(matches!(
+            update,
+            Ok(StartupCommand::Update(opts))
+                if opts.version.as_deref() == Some("v0.4.0")
+                    && opts.stage_only
+                    && !opts.apply
+                    && opts.yes
+        ));
+
+        let apply = parse_startup_command(
+            ["update", "--apply"].into_iter().map(str::to_owned),
+            |_| {},
+        );
+        assert!(matches!(
+            apply,
+            Ok(StartupCommand::Update(opts)) if opts.apply && !opts.stage_only
+        ));
+    }
+
+    #[test]
+    fn parses_setup_and_yes_flags() {
+        let setup_yes = parse_startup_command(
+            ["--setup", "--yes"].into_iter().map(str::to_owned),
+            |_| {},
+        );
+        assert!(matches!(
+            setup_yes,
+            Ok(StartupCommand::DedicatedServer(opts)) if opts.setup && opts.yes
+        ));
+
+        let install_alias =
+            parse_startup_command(std::iter::once("--install").map(str::to_owned), |_| {});
+        assert!(matches!(
+            install_alias,
+            Ok(StartupCommand::DedicatedServer(opts)) if opts.setup && !opts.yes
+        ));
     }
 }

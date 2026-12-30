@@ -51,11 +51,14 @@ pub use pvp::PVPConfig;
 pub use server_links::ServerLinksConfig;
 pub use telemetry::TelemetryConfig;
 pub use update_checker::UpdateCheckerConfig;
+pub use updater::{DEFAULT_UPDATER_REPO, UpdaterConfig};
 
 /// Telemetry configuration options.
 pub mod telemetry;
 /// Update checker configuration options.
 pub mod update_checker;
+/// Automatic updater configuration options.
+pub mod updater;
 
 mod commands;
 
@@ -231,6 +234,9 @@ pub struct AdvancedConfiguration {
     /// Optional embedded local web management panel configuration.
     #[toml(default = Self::default().panel)]
     pub panel: PanelConfig,
+    /// Automatic update checking and restart-time self-update configuration.
+    #[toml(default = Self::default().updater)]
+    pub updater: UpdaterConfig,
 }
 
 /// Basic configuration for core server settings.

@@ -12,14 +12,14 @@ use crate::entity::player::Player;
 use crate::server::Server;
 
 const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
-const GITHUB_LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/Pumpkin-MC/Pumpkin/releases/latest";
 
 /// Metadata for a GitHub release returned by the GitHub REST API.
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct GitHubRelease {
     pub tag_name: String,
     pub html_url: String,
+    #[serde(default)]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -178,8 +178,9 @@ pub fn build_update_notification_message(release: &GitHubRelease) -> TextCompone
 
 /// Sends an update notification in chat if the player is an operator and an update was found.
 pub fn notify_update_if_op(server: &Server, player: &Player) {
-    if !server.advanced_config.update_checker.enabled
-        || !server.advanced_config.update_checker.notify_ops_on_join
+    let updater = &server.advanced_config.updater;
+    if !updater.check_on_startup
+        || !updater.notify_ops_on_join
         || player.permission_lvl.load() <= PermissionLvl::Zero
     {
         return;
@@ -190,26 +191,22 @@ pub fn notify_update_if_op(server: &Server, player: &Player) {
     }
 }
 
-/// Starts a background task to check for new Pumpkin updates on startup if enabled in configuration.
+/// Starts a background task to check for new `PumpkinPreserve` updates on startup if enabled.
 pub fn start_update_checker(server: &Arc<Server>) {
-    let config = &server.advanced_config.update_checker;
-    if !config.enabled {
-        debug!("Update checker is disabled in configuration.");
+    let updater = server.advanced_config.updater.clone();
+    if !updater.check_on_startup {
+        debug!("Startup update checker is disabled in configuration.");
         return;
     }
 
-    let connect_timeout = config.connect_timeout;
-    let read_timeout = config.read_timeout;
-    let notify_ops = config.notify_ops_on_join;
+    let notify_ops = updater.notify_ops_on_join;
     let server_task = server.clone();
 
     server.spawn_task(async move {
         let result = tokio::select! {
-            res = check_for_updates_from_url(
-                GITHUB_LATEST_RELEASE_URL,
+            res = crate::updater::check_latest_release(
+                &updater,
                 CARGO_PKG_VERSION,
-                connect_timeout,
-                read_timeout,
             ) => res,
             () = server_task.stop_token.cancelled() => return,
         };
@@ -217,7 +214,7 @@ pub fn start_update_checker(server: &Arc<Server>) {
         match result {
             Ok(Some(release)) => {
                 warn!(
-                    "A new version of Pumpkin is available: {} (current: {}). Download it at {}",
+                    "A new version of PumpkinPreserve is available: {} (current: {}). Run `/update` or `pumpkin update`, or download it at {}",
                     TextComponent::text(release.tag_name.clone())
                         .color_named(NamedColor::Green)
                         .to_pretty_console(),
@@ -241,10 +238,10 @@ pub fn start_update_checker(server: &Arc<Server>) {
                 let _ = server_task.available_update.set(release);
             }
             Ok(None) => {
-                debug!("Pumpkin is up to date ({CARGO_PKG_VERSION}).");
+                debug!("PumpkinPreserve is up to date ({CARGO_PKG_VERSION}).");
             }
             Err(err) => {
-                debug!("Failed to check for Pumpkin updates: {err}");
+                debug!("Skipping startup update check (network/rate-limit error): {err}");
             }
         }
     });
@@ -314,6 +311,7 @@ mod tests {
                 tag_name: "0.3.0+26.3-26.60".to_string(),
                 html_url: "https://github.com/Pumpkin-MC/Pumpkin/releases/tag/0.3.0%2B26.3-26.60"
                     .to_string(),
+                body: None,
             })
         );
 

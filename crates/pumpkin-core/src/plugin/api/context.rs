@@ -514,6 +514,85 @@ impl Context {
             .has_permission(player_uuid, permission, player_op_level)
     }
 
+    /// Schedules a synchronous one-shot task owned by this plugin to run on the next server tick.
+    ///
+    /// Returns `None` if this plugin is currently unloading.
+    #[must_use]
+    pub fn run_task<F>(&self, callback: F) -> Option<crate::plugin::scheduler::PluginTaskHandle>
+    where
+        F: FnMut(&Arc<Server>) + Send + 'static,
+    {
+        if self.is_closed() {
+            return None;
+        }
+        Some(
+            self.plugin_manager
+                .scheduler
+                .run_task(Some(self.metadata.name.clone()), callback),
+        )
+    }
+
+    /// Schedules a synchronous one-shot task owned by this plugin to run after `delay_ticks`.
+    ///
+    /// Returns `None` if this plugin is currently unloading.
+    #[must_use]
+    pub fn run_task_later<F>(
+        &self,
+        delay_ticks: u64,
+        callback: F,
+    ) -> Option<crate::plugin::scheduler::PluginTaskHandle>
+    where
+        F: FnMut(&Arc<Server>) + Send + 'static,
+    {
+        if self.is_closed() {
+            return None;
+        }
+        Some(self.plugin_manager.scheduler.run_task_later(
+            Some(self.metadata.name.clone()),
+            delay_ticks,
+            callback,
+        ))
+    }
+
+    /// Schedules a synchronous repeating task owned by this plugin.
+    ///
+    /// Runs after `delay_ticks` and repeats every `period_ticks.max(1)` ticks until cancelled
+    /// or until the plugin unloads. Returns `None` if this plugin is currently unloading.
+    #[must_use]
+    pub fn run_task_timer<F>(
+        &self,
+        delay_ticks: u64,
+        period_ticks: u64,
+        callback: F,
+    ) -> Option<crate::plugin::scheduler::PluginTaskHandle>
+    where
+        F: FnMut(&Arc<Server>) + Send + 'static,
+    {
+        if self.is_closed() {
+            return None;
+        }
+        Some(self.plugin_manager.scheduler.run_task_timer(
+            Some(self.metadata.name.clone()),
+            delay_ticks,
+            period_ticks,
+            callback,
+        ))
+    }
+
+    /// Cancels a previously scheduled task by ID if it is owned by this plugin.
+    pub fn cancel_task(&self, id: crate::plugin::scheduler::PluginTaskId) -> bool {
+        self.plugin_manager
+            .scheduler
+            .cancel_plugin_task(&self.metadata.name, id)
+    }
+
+    /// Cancels all scheduled tasks owned by this plugin.
+    pub fn cancel_all_tasks(&self) -> usize {
+        self.plugin_manager
+            .scheduler
+            .cancel_plugin_tasks(&self.metadata.name)
+    }
+
     /// Registers an event handler for a specific event type.
     ///
     /// The handler may only read, not modify the event payload.

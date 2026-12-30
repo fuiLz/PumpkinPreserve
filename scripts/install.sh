@@ -23,6 +23,7 @@ ENABLE_PANEL="true"
 STRICT_SERIAL_TICK_ORDER="true"
 ACCEPTS_TRANSFERS="false"
 KNOCKBACK_REACH="4.0"
+DRY_RUN="false"
 
 TMP_DIR=""
 
@@ -64,6 +65,7 @@ Options:
   --mirror <url-prefix>     GitHub download mirror prefix (also supports GITHUB_MIRROR env var)
   --port <port>             Minecraft Java listen port (default: 25565)
   --panel-port <port>       Built-in Web Panel localhost port (default: 25590)
+  --dry-run                 Validate arguments and print the resolved configuration without modifying the system
   --action <action>         Action to perform:
                             install | start | stop | restart | status |
                             update | logs | panel-info | uninstall
@@ -593,6 +595,14 @@ init_and_patch_config() {
     fi
   fi
 
+  # 7. [updater] defaults
+  if ! toml_section_has_key "${config_file}" "updater" "check_on_startup"; then
+    toml_set_section_key "${config_file}" "updater" "check_on_startup" "true"
+  fi
+  if ! toml_section_has_key "${config_file}" "updater" "auto_apply_on_restart"; then
+    toml_set_section_key "${config_file}" "updater" "auto_apply_on_restart" "true"
+  fi
+
   chown "${PUMPKIN_USER}:${PUMPKIN_USER}" "${config_file}"
   chmod 0640 "${config_file}"
   log_info "Wrote configuration file: ${config_file}"
@@ -929,10 +939,24 @@ EOF
 }
 
 action_install() {
-  require_root
   validate_port "${SERVER_PORT}" "Minecraft server port"
   validate_port "${PANEL_PORT}" "Web Panel port"
 
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    if [[ "${NON_INTERACTIVE}" != "true" && -r /dev/tty && -w /dev/tty ]]; then
+      run_wizard
+    else
+      if [[ "${MODE}" == "subserver" ]]; then
+        ENABLE_PANEL="false"
+      else
+        ENABLE_PANEL="true"
+      fi
+    fi
+    log_info "Dry run summary: dir=${INSTALL_DIR}, mode=${MODE}, port=${SERVER_PORT}, panel=${ENABLE_PANEL}, panel_port=${PANEL_PORT}, version=${VERSION}"
+    return 0
+  fi
+
+  require_root
   run_wizard
   download_and_install_binary
   ensure_pumpkin_user
@@ -1048,6 +1072,10 @@ parse_args() {
         [[ $# -ge 2 ]] || die "--panel-port requires a port number"
         PANEL_PORT="$2"
         shift 2
+        ;;
+      --dry-run)
+        DRY_RUN="true"
+        shift
         ;;
       --action)
         [[ $# -ge 2 ]] || die "--action requires an action name"

@@ -5,11 +5,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pumpkin::DedicatedServerOptions;
+use pumpkin::{DedicatedServerOptions, UpdateCliOptions};
 use pumpkin_config::{LoadConfiguration, PanelConfig, PumpkinConfig};
 use pumpkin_core::{
     PumpkinServer, RESTART_EXIT_CODE, RESTART_REQUESTED, SERVER_EXIT_CODE, data::VanillaData,
     plugin::loader::PluginLoader,
+    updater::{
+        UpdaterError, apply_staged_update, check_latest_release, has_staged_update,
+        stage_release_update,
+    },
 };
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_panel::{PanelServer, logs::LogBuffer};
@@ -42,6 +46,33 @@ pub async fn run(options: DedicatedServerOptions) {
         exit(0);
     }
 
+    // Apply any staged self-update before opening worlds or starting listeners.
+    if config.advanced.updater.auto_apply_on_restart
+        && let Ok(current_exe) = std::env::current_exe()
+        && has_staged_update(&current_exe)
+    {
+        match apply_staged_update(&current_exe) {
+            Ok(Some(applied)) => {
+                report_pre_logger_info(&format!(
+                    "Applied staged PumpkinPreserve update {} (backup saved to {}). Restarting...",
+                    applied.version,
+                    applied.backup_path.display()
+                ));
+                if std::env::var_os("INVOCATION_ID").is_some() {
+                    exit(RESTART_EXIT_CODE);
+                }
+                spawn_self_restart(Some(&applied.executable_path));
+                exit(0);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                report_pre_logger_error(&format!(
+                    "Failed to apply staged update (continuing with current binary): {err}"
+                ));
+            }
+        }
+    }
+
     // Apply any staged backup restore before worlds are opened.
     let pending_restore_err =
         pumpkin_panel::backup::apply_pending_restore(&exec_dir, &config.advanced.panel.backup_dir)
@@ -50,13 +81,28 @@ pub async fn run(options: DedicatedServerOptions) {
         report_pre_logger_error(&format!("Failed to apply pending backup restore: {err}"));
     }
 
-    // First-run interactive prompt for the optional embedded management panel.
-    if options.convert_world.is_none()
-        && !config.advanced.panel.prompted
-        && std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-    {
-        run_first_time_panel_wizard(&exec_dir, &mut config);
+    let is_interactive =
+        !options.yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+
+    // First-run / explicit `--setup` interactive wizard for the optional embedded management panel.
+    if options.convert_world.is_none() {
+        if options.yes {
+            if !config.advanced.panel.prompted {
+                config.advanced.panel.prompted = true;
+                config.advanced.panel.enabled = !config.advanced.networking.proxy.enabled;
+                if config.advanced.panel.enabled && config.advanced.panel.token.is_empty() {
+                    config.advanced.panel.token = PanelConfig::generate_token();
+                }
+                let _ = persist_panel_settings(&exec_dir, &config.advanced.panel);
+            }
+        } else if is_interactive && (options.setup || !config.advanced.panel.prompted) {
+            run_first_time_panel_wizard(&exec_dir, &mut config);
+        }
+    }
+
+    if options.setup {
+        report_pre_logger_info("Setup complete. Configuration saved to pumpkin.toml.");
+        exit(0);
     }
 
     if config.advanced.panel.enabled && config.advanced.panel.token.is_empty() {
@@ -231,6 +277,7 @@ pub async fn run(options: DedicatedServerOptions) {
     let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![wasm_loader, native_wit_loader];
 
     let panel_cfg = config.advanced.panel.clone();
+    let auto_apply_on_restart = config.advanced.updater.auto_apply_on_restart;
     let pumpkin_server = PumpkinServer::new(
         config.basic,
         config.advanced,
@@ -326,10 +373,30 @@ pub async fn run(options: DedicatedServerOptions) {
     );
 
     if RESTART_REQUESTED.load(Ordering::Acquire) {
+        let mut restart_exe_override = None;
+        if auto_apply_on_restart
+            && let Ok(current_exe) = std::env::current_exe()
+            && has_staged_update(&current_exe)
+        {
+            match apply_staged_update(&current_exe) {
+                Ok(Some(applied)) => {
+                    info!(
+                        "Applied staged update {} (previous binary backed up to {})",
+                        applied.version,
+                        applied.backup_path.display()
+                    );
+                    restart_exe_override = Some(applied.executable_path);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::error!("Failed to apply staged update during restart: {err}");
+                }
+            }
+        }
         if std::env::var_os("INVOCATION_ID").is_some() {
             exit(RESTART_EXIT_CODE);
         }
-        spawn_self_restart();
+        spawn_self_restart(restart_exe_override.as_deref());
         exit(0);
     }
 
@@ -386,10 +453,174 @@ fn is_process_alive(pid: u32) -> bool {
 
 #[expect(
     clippy::print_stderr,
-    reason = "pending backup restore runs before logger initialization"
+    reason = "pending backup restore and updater run before logger initialization"
 )]
 fn report_pre_logger_error(message: &str) {
     eprintln!("{message}");
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "pre-logger startup setup and updater messages run before logger initialization"
+)]
+fn report_pre_logger_info(message: &str) {
+    println!("{message}");
+}
+
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "standalone CLI command writes user-facing output directly"
+)]
+pub async fn run_check_update_cli(options: UpdateCliOptions) -> i32 {
+    let exec_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let mut updater_cfg = PumpkinConfig::load(&exec_dir).advanced.updater;
+    if let Some(repo) = options.repo {
+        updater_cfg.repo = repo;
+    }
+    if let Some(mirror) = options.mirror {
+        updater_cfg.mirror = mirror;
+    }
+
+    println!(
+        "Checking {} for updates (current: {CARGO_PKG_VERSION})...",
+        updater_cfg.effective_repo()
+    );
+
+    match check_latest_release(&updater_cfg, CARGO_PKG_VERSION).await {
+        Ok(Some(release)) => {
+            println!("Update available: {}", release.tag_name);
+            println!("Release URL     : {}", release.html_url);
+            if let Some(body) = release.body.as_deref() {
+                let preview: Vec<&str> = body
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(5)
+                    .collect();
+                if !preview.is_empty() {
+                    println!("Release notes   :");
+                    for line in preview {
+                        println!("  {line}");
+                    }
+                }
+            }
+            println!("Run `pumpkin update` to download and apply this release.");
+            0
+        }
+        Ok(None) => {
+            println!("PumpkinPreserve is already up to date ({CARGO_PKG_VERSION}).");
+            0
+        }
+        Err(err) => {
+            eprintln!("Failed to check for updates: {err}");
+            1
+        }
+    }
+}
+
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "standalone CLI command writes user-facing output directly"
+)]
+pub async fn run_update_cli(options: UpdateCliOptions) -> i32 {
+    let exec_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let mut updater_cfg = PumpkinConfig::load(&exec_dir).advanced.updater;
+    if let Some(repo) = options.repo {
+        updater_cfg.repo = repo;
+    }
+    if let Some(mirror) = options.mirror {
+        updater_cfg.mirror = mirror;
+    }
+
+    let Ok(current_exe) = std::env::current_exe() else {
+        eprintln!("Failed to resolve the current executable path.");
+        return 1;
+    };
+
+    if options.apply
+        && !options.stage_only
+        && options.version.is_none()
+        && has_staged_update(&current_exe)
+    {
+        println!("Applying previously staged PumpkinPreserve update...");
+        return match apply_staged_update(&current_exe) {
+            Ok(Some(applied)) => {
+                println!(
+                    "Successfully updated {} to {} (previous version backed up to {}).",
+                    applied.executable_path.display(),
+                    applied.version,
+                    applied.backup_path.display()
+                );
+                0
+            }
+            Ok(None) => {
+                eprintln!("No staged update was found to apply.");
+                1
+            }
+            Err(err) => {
+                eprintln!("Failed to replace executable: {err}");
+                1
+            }
+        };
+    }
+
+    println!(
+        "Downloading and verifying PumpkinPreserve update from {}...",
+        updater_cfg.effective_repo()
+    );
+
+    let staged = match stage_release_update(
+        &current_exe,
+        &updater_cfg,
+        options.version.as_deref(),
+    )
+    .await
+    {
+        Ok(staged) => staged,
+        Err(UpdaterError::AlreadyUpToDate { current }) => {
+            println!("PumpkinPreserve is already up to date ({current}).");
+            return 0;
+        }
+        Err(err) => {
+            eprintln!("Update failed: {err}");
+            return 1;
+        }
+    };
+
+    println!(
+        "Verified {} ({}, sha256={}).",
+        staged.version, staged.asset_name, staged.sha256
+    );
+
+    if options.stage_only {
+        println!(
+            "Staged update at {}. Restart the server to apply it automatically.",
+            staged.staged_path.display()
+        );
+        return 0;
+    }
+
+    match apply_staged_update(&current_exe) {
+        Ok(Some(applied)) => {
+            println!(
+                "Successfully updated {} to {} (previous version backed up to {}).",
+                applied.executable_path.display(),
+                applied.version,
+                applied.backup_path.display()
+            );
+            0
+        }
+        Ok(None) => {
+            eprintln!("No staged update was found to apply.");
+            1
+        }
+        Err(err) => {
+            eprintln!("Failed to replace executable (staged update kept): {err}");
+            1
+        }
+    }
 }
 
 #[expect(
@@ -436,34 +667,22 @@ fn run_first_time_panel_wizard(exec_dir: &std::path::Path, config: &mut PumpkinC
 }
 
 fn persist_panel_settings(exec_dir: &std::path::Path, panel: &PanelConfig) -> Result<(), String> {
-    let raw = pumpkin_panel::config_api::read_raw_config(exec_dir)?;
-    let mut doc: toml::Value =
-        toml::from_str(&raw).map_err(|e| format!("Failed to parse pumpkin.toml: {e}"))?;
-    let Some(root_table) = doc.as_table_mut() else {
-        return Err("pumpkin.toml root is not a table".to_string());
-    };
-    if !root_table.get("panel").is_some_and(toml::Value::is_table) {
-        root_table.insert(
-            "panel".to_string(),
-            toml::Value::Table(toml::map::Map::new()),
-        );
-    }
-    if let Some(toml::Value::Table(tbl)) = root_table.get_mut("panel") {
-        tbl.insert("enabled".to_string(), toml::Value::Boolean(panel.enabled));
-        tbl.insert("prompted".to_string(), toml::Value::Boolean(panel.prompted));
-        tbl.insert(
-            "token".to_string(),
-            toml::Value::String(panel.token.clone()),
-        );
-    }
-    let serialized =
-        toml::to_string_pretty(&doc).map_err(|e| format!("Failed to serialize TOML: {e}"))?;
-    pumpkin_panel::config_api::write_raw_config(exec_dir, &serialized)
+    pumpkin_panel::config_api::save_panel_wizard_settings(
+        exec_dir,
+        panel.enabled,
+        panel.prompted,
+        &panel.token,
+    )
 }
 
-fn spawn_self_restart() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
+fn spawn_self_restart(exe_override: Option<&std::path::Path>) {
+    let exe = if let Some(path) = exe_override {
+        path.to_path_buf()
+    } else {
+        let Ok(current) = std::env::current_exe() else {
+            return;
+        };
+        current
     };
     let mut forwarded = Vec::new();
     let mut iter = std::env::args().skip(1);

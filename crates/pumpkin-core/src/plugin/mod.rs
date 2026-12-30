@@ -33,6 +33,8 @@ pub mod pdc;
 /// host features, or register a dynamic permission provider for players.
 pub mod permissions;
 mod reloading;
+/// Tick-based delayed and repeating task scheduler for plugins.
+pub mod scheduler;
 mod unload;
 
 use unload::{UnloadGuard, release_library};
@@ -795,6 +797,8 @@ pub struct PluginManager {
     /// Optional dynamic player permission provider (e.g. a LuckPerms-like plugin),
     /// paired with the registering plugin's name so unload always clears it.
     permission_provider: ArcSwap<Option<PermissionProviderEntry>>,
+    /// Tick-based synchronous plugin task scheduler driven by `tick_loaders`.
+    pub scheduler: scheduler::PluginScheduler,
 }
 
 /// Represents a successfully loaded plugin
@@ -881,6 +885,7 @@ impl PluginManager {
             hot_events: AtomicU64::new(0),
             hot_events_lock: SyncMutex::new(()),
             permission_provider: ArcSwap::from_pointee(None),
+            scheduler: scheduler::PluginScheduler::new(),
         }
     }
 
@@ -968,8 +973,9 @@ impl PluginManager {
         retry_tasks
     }
 
-    /// Lets every loader run its per-tick work.
+    /// Lets every loader and the plugin tick scheduler run their per-tick work.
     pub fn tick_loaders(&self, server: &Arc<Server>) {
+        self.scheduler.tick(server);
         if let Ok(loaders) = self.loaders.try_read() {
             for registered in loaders.iter() {
                 registered.loader.on_tick(server);

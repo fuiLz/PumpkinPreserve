@@ -86,6 +86,9 @@ pub fn create_world_backup(
     backup_dir: &str,
     max_backups: usize,
 ) -> Result<BackupEntry, String> {
+    if !is_safe_single_segment(world_name) {
+        return Err("Invalid world name".to_string());
+    }
     let world_dir = root.join(world_name);
     if !world_dir.is_dir() {
         return Err(format!(
@@ -104,8 +107,15 @@ pub fn create_world_backup(
         now.minute(),
         now.second()
     );
-    let file_name = format!("{world_name}-{stamp}.zip");
-    let zip_path = dir.join(&file_name);
+    let base_name = format!("{world_name}-{stamp}");
+    let mut file_name = format!("{base_name}.zip");
+    let mut zip_path = dir.join(&file_name);
+    let mut suffix: u32 = 1;
+    while zip_path.exists() {
+        file_name = format!("{base_name}-{suffix}.zip");
+        zip_path = dir.join(&file_name);
+        suffix = suffix.saturating_add(1);
+    }
     let tmp_path = dir.join(format!("{file_name}.tmp"));
 
     let file = File::create(&tmp_path).map_err(|e| format!("Failed to create backup file: {e}"))?;
@@ -251,48 +261,8 @@ pub fn schedule_restore(
     crate::files::write_bytes_atomic(&dir.join(RESTORE_MARKER_FILE), &payload)
 }
 
-/// Checks for a staged backup restore (`backups/.restore_pending.json`) on server startup
-/// BEFORE worlds are opened, safely backing up the previous world folder and extracting the zip.
-pub fn apply_pending_restore(root: &Path, backup_dir: &str) -> Result<bool, String> {
-    let dir = root.join(backup_dir);
-    let marker_path = dir.join(RESTORE_MARKER_FILE);
-    if !marker_path.is_file() {
-        return Ok(false);
-    }
-    let raw =
-        std::fs::read(&marker_path).map_err(|e| format!("Failed to read restore marker: {e}"))?;
-    let marker: PendingRestore =
-        serde_json::from_slice(&raw).map_err(|e| format!("Invalid restore marker JSON: {e}"))?;
-    if !is_valid_backup_filename(&marker.backup_file) {
-        return Err(format!(
-            "Invalid backup filename in restore marker: '{}'",
-            marker.backup_file
-        ));
-    }
-    if !is_safe_single_segment(&marker.world_name) {
-        return Err(format!(
-            "Invalid world name in restore marker: '{}'",
-            marker.world_name
-        ));
-    }
-    let zip_path = dir.join(&marker.backup_file);
-    if !zip_path.is_file() {
-        let _ = std::fs::remove_file(&marker_path);
-        return Err(format!(
-            "Pending restore archive '{}' not found",
-            marker.backup_file
-        ));
-    }
-
-    let world_dir = root.join(&marker.world_name);
-    let staging_dir = root.join(format!("{}.restoring", marker.world_name));
-    if staging_dir.exists() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-    }
-    std::fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("Failed to create restore staging dir: {e}"))?;
-
-    let file = File::open(&zip_path).map_err(|e| format!("Failed to open backup zip: {e}"))?;
+fn extract_zip_to_staging(zip_path: &Path, staging_dir: &Path) -> Result<(), String> {
+    let file = File::open(zip_path).map_err(|e| format!("Failed to open backup zip: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Invalid backup zip archive: {e}"))?;
 
@@ -318,15 +288,91 @@ pub fn apply_pending_restore(root: &Path, backup_dir: &str) -> Result<bool, Stri
                 .map_err(|e| format!("Failed to extract restored file: {e}"))?;
         }
     }
+    Ok(())
+}
 
-    if world_dir.exists() {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        let prev_dir = root.join(format!("{}.before_restore-{now}", marker.world_name));
-        std::fs::rename(&world_dir, &prev_dir)
-            .map_err(|e| format!("Failed to preserve previous world: {e}"))?;
+/// Checks for a staged backup restore (`backups/.restore_pending.json`) on server startup
+/// BEFORE worlds are opened, safely backing up the previous world folder and extracting the zip.
+pub fn apply_pending_restore(root: &Path, backup_dir: &str) -> Result<bool, String> {
+    let dir = root.join(backup_dir);
+    let marker_path = dir.join(RESTORE_MARKER_FILE);
+    if !marker_path.is_file() {
+        return Ok(false);
     }
-    std::fs::rename(&staging_dir, &world_dir)
-        .map_err(|e| format!("Failed to activate restored world: {e}"))?;
+    let raw = match std::fs::read(&marker_path) {
+        Ok(raw) => raw,
+        Err(e) => {
+            let _ = std::fs::remove_file(&marker_path);
+            return Err(format!("Failed to read restore marker: {e}"));
+        }
+    };
+    let marker: PendingRestore = match serde_json::from_slice(&raw) {
+        Ok(marker) => marker,
+        Err(e) => {
+            let _ = std::fs::remove_file(&marker_path);
+            return Err(format!("Invalid restore marker JSON: {e}"));
+        }
+    };
+    if !is_valid_backup_filename(&marker.backup_file) {
+        let _ = std::fs::remove_file(&marker_path);
+        return Err(format!(
+            "Invalid backup filename in restore marker: '{}'",
+            marker.backup_file
+        ));
+    }
+    if !is_safe_single_segment(&marker.world_name) {
+        let _ = std::fs::remove_file(&marker_path);
+        return Err(format!(
+            "Invalid world name in restore marker: '{}'",
+            marker.world_name
+        ));
+    }
+    let zip_path = dir.join(&marker.backup_file);
+    if !zip_path.is_file() {
+        let _ = std::fs::remove_file(&marker_path);
+        return Err(format!(
+            "Pending restore archive '{}' not found",
+            marker.backup_file
+        ));
+    }
+
+    let world_dir = root.join(&marker.world_name);
+    let staging_dir = root.join(format!("{}.restoring", marker.world_name));
+    if staging_dir.exists() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    }
+    if let Err(e) = std::fs::create_dir_all(&staging_dir) {
+        let _ = std::fs::remove_file(&marker_path);
+        return Err(format!("Failed to create restore staging dir: {e}"));
+    }
+
+    if let Err(err) = extract_zip_to_staging(&zip_path, &staging_dir) {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        let _ = std::fs::remove_file(&marker_path);
+        return Err(err);
+    }
+
+    let prev_dir = if world_dir.exists() {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let prev = root.join(format!("{}.before_restore-{now}", marker.world_name));
+        if let Err(e) = std::fs::rename(&world_dir, &prev) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            let _ = std::fs::remove_file(&marker_path);
+            return Err(format!("Failed to preserve previous world: {e}"));
+        }
+        Some(prev)
+    } else {
+        None
+    };
+
+    if let Err(e) = std::fs::rename(&staging_dir, &world_dir) {
+        if let Some(prev) = prev_dir {
+            let _ = std::fs::rename(&prev, &world_dir);
+        }
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        let _ = std::fs::remove_file(&marker_path);
+        return Err(format!("Failed to activate restored world: {e}"));
+    }
     let _ = std::fs::remove_file(&marker_path);
     Ok(true)
 }
@@ -387,7 +433,65 @@ mod tests {
                 apply_pending_restore(dir.path(), "backups").is_err(),
                 "expected ({backup_file}, {world_name}) to be rejected"
             );
+            assert!(
+                !backups_dir.join(RESTORE_MARKER_FILE).exists(),
+                "invalid marker should be removed on error"
+            );
         }
+    }
+
+    #[test]
+    fn create_world_backup_rejects_unsafe_world_name_and_avoids_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path().join("world");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join("level.dat"), b"world-data").unwrap();
+
+        for bad_world in ["", ".", "..", "../escape", "sub/world", "C:world"] {
+            assert!(
+                create_world_backup(dir.path(), bad_world, "backups", 5).is_err(),
+                "expected unsafe world name '{bad_world}' to be rejected"
+            );
+        }
+
+        let first = create_world_backup(dir.path(), "world", "backups", 5).unwrap();
+        let second = create_world_backup(dir.path(), "world", "backups", 5).unwrap();
+        assert_ne!(first.name, second.name);
+        assert_eq!(list_backups(dir.path(), "backups").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn apply_pending_restore_cleans_marker_and_staging_on_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups_dir = dir.path().join("backups");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        let marker_path = backups_dir.join(RESTORE_MARKER_FILE);
+
+        // Corrupt JSON marker
+        std::fs::write(&marker_path, b"{not valid json").unwrap();
+        assert!(apply_pending_restore(dir.path(), "backups").is_err());
+        assert!(!marker_path.exists());
+
+        // Corrupt zip file
+        std::fs::write(backups_dir.join("broken.zip"), b"not a zip archive").unwrap();
+        schedule_restore(dir.path(), "backups", "broken.zip", "world").unwrap();
+        assert!(apply_pending_restore(dir.path(), "backups").is_err());
+        assert!(!marker_path.exists());
+        assert!(!dir.path().join("world.restoring").exists());
+
+        // Zip containing an unsafe path
+        let bad_zip = backups_dir.join("traversal.zip");
+        let file = File::create(&bad_zip).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("../escape.txt", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"evil").unwrap();
+        let finished_file = zip.finish().unwrap();
+        drop(finished_file);
+        schedule_restore(dir.path(), "backups", "traversal.zip", "world").unwrap();
+        assert!(apply_pending_restore(dir.path(), "backups").is_err());
+        assert!(!marker_path.exists());
+        assert!(!dir.path().join("world.restoring").exists());
     }
 
     #[test]
