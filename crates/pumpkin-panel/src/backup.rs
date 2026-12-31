@@ -1,11 +1,26 @@
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use time::OffsetDateTime;
 use zip::write::SimpleFileOptions;
 
 const RESTORE_MARKER_FILE: &str = ".restore_pending.json";
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_RESTORE_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB
+const RESERVED_WORLD_NAMES: &[&str] = &[
+    "backups",
+    "plugins",
+    "logs",
+    "config",
+    "mods",
+    "libraries",
+    "versions",
+    "cache",
+    "crash-reports",
+    ".git",
+];
 
 #[derive(Serialize)]
 pub struct BackupEntry {
@@ -20,6 +35,50 @@ struct PendingRestore {
     world_name: String,
 }
 
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            let _ = crate::files::delete_path_no_follow(path);
+        }
+    }
+}
+
 fn is_safe_single_segment(name: &str) -> bool {
     if name.is_empty()
         || name == "."
@@ -29,15 +88,113 @@ fn is_safe_single_segment(name: &str) -> bool {
         return false;
     }
     let mut components = Path::new(name).components();
-    matches!(components.next(), Some(std::path::Component::Normal(_)))
-        && components.next().is_none()
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn is_safe_world_name(name: &str) -> bool {
+    is_safe_single_segment(name)
+        && !name.starts_with('.')
+        && !RESERVED_WORLD_NAMES
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
 }
 
 fn is_valid_backup_filename(name: &str) -> bool {
     is_safe_single_segment(name)
+        && !name.starts_with('.')
         && Path::new(name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+}
+
+const fn is_zip_symlink(unix_mode: Option<u32>) -> bool {
+    match unix_mode {
+        Some(mode) => (mode & 0o17_0000) == 0o12_0000,
+        None => false,
+    }
+}
+
+fn validate_zip_entry_path(raw_name: &str, enclosed: Option<&Path>) -> Result<PathBuf, String> {
+    if raw_name.is_empty()
+        || raw_name.contains(['\0', '\\', ':'])
+        || raw_name.starts_with('/')
+    {
+        return Err(format!("Backup archive contains unsafe path '{raw_name}'"));
+    }
+    let Some(path) = enclosed else {
+        return Err(format!("Backup archive contains unsafe path '{raw_name}'"));
+    };
+
+    let mut normalized = PathBuf::new();
+    let mut count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let Some(seg_str) = seg.to_str() else {
+                    return Err("Backup archive contains non-UTF-8 path".to_string());
+                };
+                if seg_str.is_empty()
+                    || seg_str == "."
+                    || seg_str == ".."
+                    || seg_str.contains(['/', '\\', '\0', ':'])
+                {
+                    return Err(format!("Backup archive contains unsafe path '{raw_name}'"));
+                }
+                normalized.push(seg);
+                count += 1;
+            }
+            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Backup archive contains unsafe path '{raw_name}'"));
+            }
+        }
+    }
+
+    if count == 0 {
+        return Err(format!("Backup archive contains empty path '{raw_name}'"));
+    }
+    Ok(normalized)
+}
+
+fn validate_world_and_backup_disjoint(
+    root: &Path,
+    backup_dir: &Path,
+    world_name: &str,
+) -> Result<PathBuf, String> {
+    if !is_safe_world_name(world_name) {
+        return Err(format!("Invalid or reserved world name '{world_name}'"));
+    }
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve server root: {e}"))?;
+    let canonical_backup = backup_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve backup directory: {e}"))?;
+    if !canonical_backup.starts_with(&canonical_root) {
+        return Err("Backup directory escapes server root".to_string());
+    }
+
+    let world_dir = canonical_root.join(world_name);
+    if world_dir == canonical_root
+        || world_dir == canonical_backup
+        || canonical_backup.starts_with(&world_dir)
+        || world_dir.starts_with(&canonical_backup)
+    {
+        return Err(
+            "Refusing to operate on a world directory that overlaps server root or backup directory"
+                .to_string(),
+        );
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&world_dir) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to operate on a symlinked world directory".to_string());
+        }
+        if !meta.is_dir() {
+            return Err("Target world path exists and is not a directory".to_string());
+        }
+    }
+
+    Ok(world_dir)
 }
 
 pub fn backup_dir_path(root: &Path, backup_dir: &str) -> Result<PathBuf, String> {
@@ -52,19 +209,16 @@ pub fn list_backups(root: &Path, backup_dir: &str) -> Result<Vec<BackupEntry>, S
     let rd = std::fs::read_dir(&dir).map_err(|e| format!("Failed to list backups: {e}"))?;
     for entry in rd.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !Path::new(&name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-        {
+        if !is_valid_backup_filename(&name) {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
         let modified_unix = meta
             .modified()
             .ok()
@@ -80,23 +234,65 @@ pub fn list_backups(root: &Path, backup_dir: &str) -> Result<Vec<BackupEntry>, S
     Ok(entries)
 }
 
+fn create_unique_temp_file(dir: &Path, base_name: &str) -> Result<(PathBuf, File), String> {
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let nonce: u64 = rand::rng().random();
+        let tmp_path = dir.join(format!(".{base_name}.{pid}.{nonce:016x}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("Failed to create temporary backup file: {err}")),
+        }
+    }
+    Err("Failed to allocate unique temporary backup file".to_string())
+}
+
+fn create_unique_staging_dir(root: &Path, world_name: &str) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let nonce: u64 = rand::rng().random();
+        let staging = root.join(format!(".{world_name}.restoring.{pid}.{nonce:016x}"));
+        match std::fs::create_dir(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("Failed to create restore staging dir: {err}")),
+        }
+    }
+    Err("Failed to allocate unique restore staging directory".to_string())
+}
+
+fn unique_previous_world_path(root: &Path, world_name: &str) -> PathBuf {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let base = format!("{world_name}.before_restore-{now}");
+    let mut candidate = root.join(&base);
+    let mut suffix: u32 = 1;
+    while std::fs::symlink_metadata(&candidate).is_ok() {
+        candidate = root.join(format!("{base}-{suffix}"));
+        suffix = suffix.saturating_add(1);
+    }
+    candidate
+}
+
 pub fn create_world_backup(
     root: &Path,
     world_name: &str,
     backup_dir: &str,
     max_backups: usize,
 ) -> Result<BackupEntry, String> {
-    if !is_safe_single_segment(world_name) {
-        return Err("Invalid world name".to_string());
-    }
-    let world_dir = root.join(world_name);
+    let dir = backup_dir_path(root, backup_dir)?;
+    let world_dir = validate_world_and_backup_disjoint(root, &dir, world_name)?;
     if !world_dir.is_dir() {
         return Err(format!(
             "World directory '{}' not found",
             world_dir.display()
         ));
     }
-    let dir = backup_dir_path(root, backup_dir)?;
+
     let now = OffsetDateTime::now_utc();
     let stamp = format!(
         "{:04}{:02}{:02}-{:02}{:02}{:02}",
@@ -108,28 +304,24 @@ pub fn create_world_backup(
         now.second()
     );
     let base_name = format!("{world_name}-{stamp}");
-    let mut file_name = format!("{base_name}.zip");
-    let mut zip_path = dir.join(&file_name);
-    let mut suffix: u32 = 1;
-    while zip_path.exists() {
-        file_name = format!("{base_name}-{suffix}.zip");
-        zip_path = dir.join(&file_name);
-        suffix = suffix.saturating_add(1);
-    }
-    let tmp_path = dir.join(format!("{file_name}.tmp"));
+    let (tmp_path, file) = create_unique_temp_file(&dir, &base_name)?;
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-    let file = File::create(&tmp_path).map_err(|e| format!("Failed to create backup file: {e}"))?;
     let mut zip = zip::ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
     add_dir_recursive(&world_dir, &world_dir, &mut zip, options)?;
-    zip.finish()
+    let mut finished_file = zip
+        .finish()
         .map_err(|e| format!("Failed to finalize backup archive: {e}"))?;
+    finished_file
+        .flush()
+        .and_then(|()| finished_file.sync_all())
+        .map_err(|e| format!("Failed to sync backup archive to disk: {e}"))?;
+    drop(finished_file);
 
-    std::fs::rename(&tmp_path, &zip_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("Failed to move backup archive into place: {e}")
-    })?;
+    let (file_name, zip_path) = rename_temp_to_unique_zip(&dir, &base_name, &tmp_path)?;
+    tmp_guard.defuse();
 
     rotate_backups(&dir, max_backups);
 
@@ -147,6 +339,36 @@ pub fn create_world_backup(
     })
 }
 
+fn rename_temp_to_unique_zip(
+    dir: &Path,
+    base_name: &str,
+    tmp_path: &Path,
+) -> Result<(String, PathBuf), String> {
+    let mut suffix: u32 = 0;
+    for _ in 0..1024 {
+        let file_name = if suffix == 0 {
+            format!("{base_name}.zip")
+        } else {
+            format!("{base_name}-{suffix}.zip")
+        };
+        let zip_path = dir.join(&file_name);
+        if std::fs::symlink_metadata(&zip_path).is_ok() {
+            suffix = suffix.saturating_add(1);
+            continue;
+        }
+        match std::fs::rename(tmp_path, &zip_path) {
+            Ok(()) => return Ok((file_name, zip_path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix.saturating_add(1);
+            }
+            Err(err) => {
+                return Err(format!("Failed to move backup archive into place: {err}"));
+            }
+        }
+    }
+    Err("Failed to allocate unique destination backup filename".to_string())
+}
+
 fn add_dir_recursive(
     base: &Path,
     current: &Path,
@@ -155,10 +377,12 @@ fn add_dir_recursive(
 ) -> Result<(), String> {
     let rd = std::fs::read_dir(current).map_err(|e| format!("Failed to read world dir: {e}"))?;
     let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
-    for entry in rd.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
+    for entry_res in rd {
+        let entry =
+            entry_res.map_err(|e| format!("Failed to read world directory entry: {e}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("Failed to inspect world entry type: {e}"))?;
         if file_type.is_symlink() {
             continue;
         }
@@ -171,7 +395,8 @@ fn add_dir_recursive(
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if file_type.is_dir() {
-            let _ = zip.add_directory(format!("{rel_str}/"), options);
+            zip.add_directory(format!("{rel_str}/"), options)
+                .map_err(|e| format!("Failed to add directory '{rel_str}' to zip: {e}"))?;
             add_dir_recursive(base, &path, zip, options)?;
         } else if file_type.is_file() {
             zip.start_file(&rel_str, options)
@@ -204,14 +429,12 @@ fn rotate_backups(dir: &Path, max_backups: usize) {
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            (p.is_file()
-                && p.extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")))
-            .then(|| {
-                let m = e
-                    .metadata()
+            let name = e.file_name().to_string_lossy().into_owned();
+            let meta = std::fs::symlink_metadata(&p).ok()?;
+            (meta.is_file() && is_valid_backup_filename(&name)).then(|| {
+                let m = meta
+                    .modified()
                     .ok()
-                    .and_then(|m| m.modified().ok())
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs());
                 (p, m)
@@ -230,8 +453,10 @@ pub fn delete_backup(root: &Path, backup_dir: &str, name: &str) -> Result<(), St
     }
     let dir = backup_dir_path(root, backup_dir)?;
     let path = dir.join(name);
-    if !path.is_file() {
-        return Err("Backup file not found".to_string());
+    let meta =
+        std::fs::symlink_metadata(&path).map_err(|_| "Backup file not found".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Backup target is not a regular file".to_string());
     }
     std::fs::remove_file(&path).map_err(|e| format!("Failed to delete backup: {e}"))
 }
@@ -245,12 +470,13 @@ pub fn schedule_restore(
     if !is_valid_backup_filename(backup_file) {
         return Err("Invalid backup filename".to_string());
     }
-    if !is_safe_single_segment(world_name) {
-        return Err("Invalid world name".to_string());
-    }
     let dir = backup_dir_path(root, backup_dir)?;
-    if !dir.join(backup_file).is_file() {
-        return Err("Backup file not found".to_string());
+    let _world_dir = validate_world_and_backup_disjoint(root, &dir, world_name)?;
+    let zip_path = dir.join(backup_file);
+    let meta =
+        std::fs::symlink_metadata(&zip_path).map_err(|_| "Backup file not found".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Backup target is not a regular file".to_string());
     }
     let marker = PendingRestore {
         backup_file: backup_file.to_string(),
@@ -261,19 +487,130 @@ pub fn schedule_restore(
     crate::files::write_bytes_atomic(&dir.join(RESTORE_MARKER_FILE), &payload)
 }
 
-fn extract_zip_to_staging(zip_path: &Path, staging_dir: &Path) -> Result<(), String> {
+/// Validates a backup zip archive before restore.
+///
+/// Verifies the archive is a regular non-symlink file, checks every entry path against
+/// ZipSlip/traversal/symlink escapes, verifies full stream decompression & CRC32 integrity,
+/// and enforces entry-count and uncompressed byte caps.
+pub fn validate_backup_archive(zip_path: &Path) -> Result<usize, String> {
+    validate_backup_archive_with_limits(
+        zip_path,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_RESTORE_UNCOMPRESSED_BYTES,
+    )
+}
+
+fn validate_backup_archive_with_limits(
+    zip_path: &Path,
+    max_entries: usize,
+    max_uncompressed_bytes: u64,
+) -> Result<usize, String> {
+    let meta = std::fs::symlink_metadata(zip_path)
+        .map_err(|e| format!("Failed to stat backup archive: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Backup archive must be a regular file".to_string());
+    }
+
+    let file = File::open(zip_path).map_err(|e| format!("Failed to open backup zip: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Invalid backup zip archive: {e}"))?;
+    let entry_count = archive.len();
+    if entry_count == 0 {
+        return Err("Backup archive is empty".to_string());
+    }
+    if entry_count > max_entries {
+        return Err(format!(
+            "Backup archive has too many entries ({entry_count} > {max_entries})"
+        ));
+    }
+
+    let mut total_uncompressed: u64 = 0;
+    for i in 0..entry_count {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read zip entry {i}: {e}"))?;
+        let raw_name = entry
+            .name()
+            .map_err(|e| format!("Invalid zip entry name at index {i}: {e}"))?;
+        if entry.is_symlink() || is_zip_symlink(entry.unix_mode()) {
+            return Err(format!(
+                "Backup archive contains forbidden symlink entry '{raw_name}'"
+            ));
+        }
+        validate_zip_entry_path(&raw_name, entry.enclosed_name().as_deref())?;
+
+        if !entry.is_dir() {
+            let declared = entry.size();
+            if total_uncompressed.saturating_add(declared) > max_uncompressed_bytes {
+                return Err(format!(
+                    "Backup archive exceeds uncompressed size limit ({max_uncompressed_bytes} bytes)"
+                ));
+            }
+            let remaining = max_uncompressed_bytes.saturating_sub(total_uncompressed);
+            let mut limited = entry.take(remaining.saturating_add(1));
+            let copied = std::io::copy(&mut limited, &mut std::io::sink())
+                .map_err(|e| format!("Corrupt backup archive entry {i}: {e}"))?;
+            if copied > remaining {
+                return Err(format!(
+                    "Backup archive exceeds uncompressed size limit ({max_uncompressed_bytes} bytes)"
+                ));
+            }
+            total_uncompressed = total_uncompressed.saturating_add(copied);
+        }
+    }
+
+    Ok(entry_count)
+}
+
+fn ensure_no_symlink_components(base: &Path, rel: &Path) -> Result<(), String> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "Refusing to traverse symlink during restore: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_zip_to_staging(
+    zip_path: &Path,
+    staging_dir: &Path,
+    max_entries: usize,
+    max_uncompressed_bytes: u64,
+) -> Result<(), String> {
+    validate_backup_archive_with_limits(zip_path, max_entries, max_uncompressed_bytes)?;
+
+    let canonical_staging = staging_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve restore staging dir: {e}"))?;
     let file = File::open(zip_path).map_err(|e| format!("Failed to open backup zip: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Invalid backup zip archive: {e}"))?;
 
+    let mut total_extracted: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed to read zip entry {i}: {e}"))?;
-        let Some(enclosed) = entry.enclosed_name() else {
-            return Err("Backup archive contains unsafe path".to_string());
-        };
-        let out_path = staging_dir.join(enclosed);
+        let raw_name = entry
+            .name()
+            .map_err(|e| format!("Invalid zip entry name at index {i}: {e}"))?;
+        if entry.is_symlink() || is_zip_symlink(entry.unix_mode()) {
+            return Err("Backup archive contains forbidden symlink entry".to_string());
+        }
+        let rel = validate_zip_entry_path(&raw_name, entry.enclosed_name().as_deref())?;
+        let out_path = canonical_staging.join(&rel);
+        if !out_path.starts_with(&canonical_staging) {
+            return Err("Backup archive entry escapes staging directory".to_string());
+        }
+        ensure_no_symlink_components(&canonical_staging, &rel)?;
+
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)
                 .map_err(|e| format!("Failed to create dir during restore: {e}"))?;
@@ -282,10 +619,19 @@ fn extract_zip_to_staging(zip_path: &Path, staging_dir: &Path) -> Result<(), Str
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed to create parent dir during restore: {e}"))?;
             }
+            let remaining = max_uncompressed_bytes.saturating_sub(total_extracted);
+            let mut limited = entry.take(remaining.saturating_add(1));
             let mut out_file = File::create(&out_path)
                 .map_err(|e| format!("Failed to create restored file: {e}"))?;
-            std::io::copy(&mut entry, &mut out_file)
+            let copied = std::io::copy(&mut limited, &mut out_file)
                 .map_err(|e| format!("Failed to extract restored file: {e}"))?;
+            if copied > remaining {
+                return Err("Backup archive exceeds uncompressed size limit".to_string());
+            }
+            out_file
+                .flush()
+                .map_err(|e| format!("Failed to flush restored file: {e}"))?;
+            total_extracted = total_extracted.saturating_add(copied);
         }
     }
     Ok(())
@@ -294,11 +640,15 @@ fn extract_zip_to_staging(zip_path: &Path, staging_dir: &Path) -> Result<(), Str
 /// Checks for a staged backup restore (`backups/.restore_pending.json`) on server startup
 /// BEFORE worlds are opened, safely backing up the previous world folder and extracting the zip.
 pub fn apply_pending_restore(root: &Path, backup_dir: &str) -> Result<bool, String> {
-    let dir = root.join(backup_dir);
+    let dir = crate::files::resolve_sandboxed_path(root, backup_dir)?;
     let marker_path = dir.join(RESTORE_MARKER_FILE);
-    if !marker_path.is_file() {
+    let Ok(marker_meta) = std::fs::symlink_metadata(&marker_path) else {
         return Ok(false);
+    };
+    if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
+        return Err("Restore marker is not a regular file".to_string());
     }
+
     let raw = match std::fs::read(&marker_path) {
         Ok(raw) => raw,
         Err(e) => {
@@ -320,43 +670,60 @@ pub fn apply_pending_restore(root: &Path, backup_dir: &str) -> Result<bool, Stri
             marker.backup_file
         ));
     }
-    if !is_safe_single_segment(&marker.world_name) {
-        let _ = std::fs::remove_file(&marker_path);
-        return Err(format!(
-            "Invalid world name in restore marker: '{}'",
-            marker.world_name
-        ));
-    }
+    let world_dir = match validate_world_and_backup_disjoint(root, &dir, &marker.world_name) {
+        Ok(world_dir) => world_dir,
+        Err(err) => {
+            let _ = std::fs::remove_file(&marker_path);
+            return Err(err);
+        }
+    };
+
     let zip_path = dir.join(&marker.backup_file);
-    if !zip_path.is_file() {
+    let Ok(zip_meta) = std::fs::symlink_metadata(&zip_path) else {
         let _ = std::fs::remove_file(&marker_path);
         return Err(format!(
             "Pending restore archive '{}' not found",
             marker.backup_file
         ));
-    }
-
-    let world_dir = root.join(&marker.world_name);
-    let staging_dir = root.join(format!("{}.restoring", marker.world_name));
-    if staging_dir.exists() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-    }
-    if let Err(e) = std::fs::create_dir_all(&staging_dir) {
+    };
+    if zip_meta.file_type().is_symlink() || !zip_meta.is_file() {
         let _ = std::fs::remove_file(&marker_path);
-        return Err(format!("Failed to create restore staging dir: {e}"));
+        return Err(format!(
+            "Pending restore archive '{}' is not a regular file",
+            marker.backup_file
+        ));
     }
 
-    if let Err(err) = extract_zip_to_staging(&zip_path, &staging_dir) {
-        let _ = std::fs::remove_dir_all(&staging_dir);
+    if let Err(err) = validate_backup_archive(&zip_path) {
         let _ = std::fs::remove_file(&marker_path);
         return Err(err);
     }
 
-    let prev_dir = if world_dir.exists() {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        let prev = root.join(format!("{}.before_restore-{now}", marker.world_name));
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve server root: {e}"))?;
+    let staging_dir = match create_unique_staging_dir(&canonical_root, &marker.world_name) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = std::fs::remove_file(&marker_path);
+            return Err(err);
+        }
+    };
+    let mut staging_guard = TempDirGuard::new(staging_dir.clone());
+
+    if let Err(err) = extract_zip_to_staging(
+        &zip_path,
+        &staging_dir,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_RESTORE_UNCOMPRESSED_BYTES,
+    ) {
+        let _ = std::fs::remove_file(&marker_path);
+        return Err(err);
+    }
+
+    let prev_dir = if std::fs::symlink_metadata(&world_dir).is_ok() {
+        let prev = unique_previous_world_path(&canonical_root, &marker.world_name);
         if let Err(e) = std::fs::rename(&world_dir, &prev) {
-            let _ = std::fs::remove_dir_all(&staging_dir);
             let _ = std::fs::remove_file(&marker_path);
             return Err(format!("Failed to preserve previous world: {e}"));
         }
@@ -369,10 +736,10 @@ pub fn apply_pending_restore(root: &Path, backup_dir: &str) -> Result<bool, Stri
         if let Some(prev) = prev_dir {
             let _ = std::fs::rename(&prev, &world_dir);
         }
-        let _ = std::fs::remove_dir_all(&staging_dir);
         let _ = std::fs::remove_file(&marker_path);
         return Err(format!("Failed to activate restored world: {e}"));
     }
+    staging_guard.defuse();
     let _ = std::fs::remove_file(&marker_path);
     Ok(true)
 }
@@ -417,6 +784,10 @@ mod tests {
             ("world.zip", "C:world"),
             ("world.zip", ".."),
             ("world.zip", ""),
+            ("world.zip", "backups"),
+            ("world.zip", "plugins"),
+            ("world.zip", "config"),
+            ("world.zip", ".hidden"),
         ];
 
         for (backup_file, world_name) in bad_cases {
@@ -447,7 +818,16 @@ mod tests {
         std::fs::create_dir_all(&world).unwrap();
         std::fs::write(world.join("level.dat"), b"world-data").unwrap();
 
-        for bad_world in ["", ".", "..", "../escape", "sub/world", "C:world"] {
+        for bad_world in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "sub/world",
+            "C:world",
+            "backups",
+            "plugins",
+        ] {
             assert!(
                 create_world_backup(dir.path(), bad_world, "backups", 5).is_err(),
                 "expected unsafe world name '{bad_world}' to be rejected"
@@ -458,6 +838,14 @@ mod tests {
         let second = create_world_backup(dir.path(), "world", "backups", 5).unwrap();
         assert_ne!(first.name, second.name);
         assert_eq!(list_backups(dir.path(), "backups").unwrap().len(), 2);
+
+        // Ensure no leftover .tmp files exist in backup dir.
+        let leftover_tmp: Vec<_> = std::fs::read_dir(dir.path().join("backups"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty());
     }
 
     #[test]
@@ -518,5 +906,129 @@ mod tests {
         if link_created {
             assert!(archive.by_name("linked_secret.txt").is_err());
         }
+    }
+
+    #[test]
+    fn validate_backup_archive_rejects_empty_symlink_backslash_and_corrupt_crc() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Empty zip archive
+        let empty_zip = dir.path().join("empty.zip");
+        let file = File::create(&empty_zip).unwrap();
+        let zip = zip::ZipWriter::new(file);
+        drop(zip.finish().unwrap());
+        assert!(validate_backup_archive(&empty_zip).is_err());
+
+        // Zip with unix symlink entry
+        let symlink_zip = dir.path().join("symlink.zip");
+        let file = File::create(&symlink_zip).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.add_symlink("evil_link", "/etc/passwd", SimpleFileOptions::default())
+            .unwrap();
+        drop(zip.finish().unwrap());
+        assert!(validate_backup_archive(&symlink_zip).is_err());
+
+        // Zip with Windows backslash / drive path
+        let backslash_zip = dir.path().join("backslash.zip");
+        let file = File::create(&backslash_zip).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("sub\\..\\escape.txt", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"evil").unwrap();
+        drop(zip.finish().unwrap());
+        assert!(validate_backup_archive(&backslash_zip).is_err());
+
+        // Zip with corrupted payload bytes (CRC mismatch)
+        let corrupt_zip = dir.path().join("corrupt_crc.zip");
+        let file = File::create(&corrupt_zip).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("level.dat", opts).unwrap();
+        zip.write_all(b"valid-world-bytes-1234567890").unwrap();
+        drop(zip.finish().unwrap());
+        let mut raw = std::fs::read(&corrupt_zip).unwrap();
+        let needle = b"valid-world-bytes";
+        let pos = raw
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        raw[pos] ^= 0xFF;
+        std::fs::write(&corrupt_zip, &raw).unwrap();
+        assert!(validate_backup_archive(&corrupt_zip).is_err());
+
+        // Zip exceeding uncompressed byte limit
+        let big_zip = dir.path().join("limit.zip");
+        let file = File::create(&big_zip).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("data.bin", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&vec![b'A'; 1024]).unwrap();
+        drop(zip.finish().unwrap());
+        assert!(validate_backup_archive_with_limits(&big_zip, 10, 512).is_err());
+        assert_eq!(
+            validate_backup_archive_with_limits(&big_zip, 10, 2048).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn apply_pending_restore_preserves_unrelated_directories_and_preexisting_restoring_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path().join("world");
+        let plugins = dir.path().join("plugins");
+        let unrelated_restoring = dir.path().join("world.restoring");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&unrelated_restoring).unwrap();
+        std::fs::write(world.join("level.dat"), b"v1").unwrap();
+        std::fs::write(plugins.join("keep.wasm"), b"plugin-bytes").unwrap();
+        std::fs::write(unrelated_restoring.join("important.txt"), b"do-not-delete").unwrap();
+
+        let created = create_world_backup(dir.path(), "world", "backups", 5).unwrap();
+        std::fs::write(world.join("level.dat"), b"v2").unwrap();
+
+        // Attempting to schedule restore targeting plugins or backups must fail.
+        assert!(schedule_restore(dir.path(), "backups", &created.name, "plugins").is_err());
+        assert!(schedule_restore(dir.path(), "backups", &created.name, "backups").is_err());
+
+        // Valid restore must not touch plugins/ or pre-existing world.restoring/.
+        schedule_restore(dir.path(), "backups", &created.name, "world").unwrap();
+        assert!(apply_pending_restore(dir.path(), "backups").unwrap());
+        assert_eq!(std::fs::read(world.join("level.dat")).unwrap(), b"v1");
+        assert_eq!(
+            std::fs::read(plugins.join("keep.wasm")).unwrap(),
+            b"plugin-bytes"
+        );
+        assert_eq!(
+            std::fs::read(unrelated_restoring.join("important.txt")).unwrap(),
+            b"do-not-delete"
+        );
+
+        // No hidden staging directories left behind.
+        let leftover_staging: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".restoring."))
+            .collect();
+        assert!(leftover_staging.is_empty());
+    }
+
+    #[test]
+    fn temp_file_guard_cleans_up_on_drop_unless_defused() {
+        let dir = tempfile::tempdir().unwrap();
+        let orphan = dir.path().join("orphan.tmp");
+        std::fs::write(&orphan, b"partial").unwrap();
+        {
+            let _guard = TempFileGuard::new(orphan.clone());
+        }
+        assert!(!orphan.exists());
+
+        let kept = dir.path().join("kept.tmp");
+        std::fs::write(&kept, b"complete").unwrap();
+        let mut guard = TempFileGuard::new(kept.clone());
+        guard.defuse();
+        drop(guard);
+        assert!(kept.exists());
     }
 }
