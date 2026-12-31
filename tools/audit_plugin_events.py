@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Cross-platform plugin event coverage auditor for PumpkinPreserve.
+
+Scans `crates/pumpkin-core/src/plugin/api/events` for defined `*Event` structs,
+checks call-site references across `crates/pumpkin-core/src`, Wasm/WIT mappings
+under `crates/pumpkin-wasm-host/src/events`, and `HotEvent` bitmask guards in
+`crates/pumpkin-core/src/plugin/mod.rs`.
+
+Matches and extends `tools/audit-plugin-events.ps1` with `--check`, `--stdout`,
+and `--json` flags for CI and non-Windows environments.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+EVENT_STRUCT_RE = re.compile(r"\bpub\s+struct\s+(\w+Event)\b")
+EVENT_IDENT_RE = re.compile(r"\b(\w+Event)\b")
+HOT_EVENT_RE = re.compile(r"HotEvent::\w+,\s*(\w+Event)::get_name_static\(\)")
+
+# Native Rust event struct names whose generated Wasm/WIT bindings use a shorter alias.
+WASM_EVENT_ALIASES: dict[str, str] = {
+    "PlayerSwapHandItemsEvent": "PlayerSwapHandsEvent",
+}
+
+
+@dataclass(frozen=True)
+class EventAuditEntry:
+    name: str
+    category: str
+    file: str
+    hit_count: int
+    hits: list[str]
+    wasm: bool
+    hot: bool
+
+
+def read_text_utf8(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def collect_event_audit(repo_root: Path) -> list[EventAuditEntry]:
+    events_dir = repo_root / "crates" / "pumpkin-core" / "src" / "plugin" / "api" / "events"
+    core_src_dir = repo_root / "crates" / "pumpkin-core" / "src"
+    wasm_events_dir = repo_root / "crates" / "pumpkin-wasm-host" / "src" / "events"
+    generated_event_bindings = (
+        repo_root
+        / "crates"
+        / "pumpkin-plugin-api"
+        / "src"
+        / "generated"
+        / "event_bindings.rs"
+    )
+    plugin_mod_path = repo_root / "crates" / "pumpkin-core" / "src" / "plugin" / "mod.rs"
+
+    if not events_dir.is_dir():
+        raise FileNotFoundError(f"Events directory not found: {events_dir}")
+
+    events_dir_resolved = events_dir.resolve()
+    core_event_hits: dict[str, set[str]] = {}
+    for rs_file in sorted(core_src_dir.rglob("*.rs")):
+        resolved = rs_file.resolve()
+        try:
+            resolved.relative_to(events_dir_resolved)
+            continue
+        except ValueError:
+            pass
+        rel = rs_file.relative_to(repo_root).as_posix()
+        # Exclude plugin/mod.rs HotEvent table self-reference from call-site counts.
+        if rel == "crates/pumpkin-core/src/plugin/mod.rs":
+            continue
+        for ident in set(EVENT_IDENT_RE.findall(read_text_utf8(rs_file))):
+            core_event_hits.setdefault(ident, set()).add(rel)
+
+    wasm_events_lower: set[str] = set()
+    if wasm_events_dir.is_dir():
+        for rs_file in sorted(wasm_events_dir.rglob("*.rs")):
+            wasm_events_lower.update(
+                ident.lower() for ident in EVENT_IDENT_RE.findall(read_text_utf8(rs_file))
+            )
+    if generated_event_bindings.is_file():
+        wasm_events_lower.update(
+            ident.lower()
+            for ident in EVENT_IDENT_RE.findall(read_text_utf8(generated_event_bindings))
+        )
+
+    hot_events: set[str] = set()
+    if plugin_mod_path.is_file():
+        mod_text = read_text_utf8(plugin_mod_path)
+        hot_events.update(HOT_EVENT_RE.findall(mod_text))
+
+    seen: set[tuple[str, str]] = set()
+    entries: list[EventAuditEntry] = []
+
+    for rs_file in sorted(events_dir.rglob("*.rs")):
+        rel_from_root = rs_file.relative_to(repo_root).as_posix()
+        rel_from_events = rs_file.relative_to(events_dir).parts
+        category = rel_from_events[0] if len(rel_from_events) >= 2 else "other"
+        content = read_text_utf8(rs_file)
+
+        for match in EVENT_STRUCT_RE.finditer(content):
+            name = match.group(1)
+            key = (category, name)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            hits = sorted(core_event_hits.get(name, ()))
+            wasm_lookup = WASM_EVENT_ALIASES.get(name, name).lower()
+            has_wasm = wasm_lookup in wasm_events_lower
+            is_hot = name in hot_events
+
+            entries.append(
+                EventAuditEntry(
+                    name=name,
+                    category=category,
+                    file=rel_from_root,
+                    hit_count=len(hits),
+                    hits=hits,
+                    wasm=has_wasm,
+                    hot=is_hot,
+                )
+            )
+
+    entries.sort(key=lambda e: (e.category, e.name))
+    return entries
+
+
+def render_markdown(entries: list[EventAuditEntry]) -> str:
+    total = len(entries)
+    fired = sum(1 for e in entries if e.hit_count > 0)
+    unfired = sum(1 for e in entries if e.hit_count == 0)
+    wasm_exposed = sum(1 for e in entries if e.wasm)
+    hot_count = sum(1 for e in entries if e.hot)
+
+    lines: list[str] = [
+        "# Plugin Event Audit",
+        "",
+        "Generated by `tools/audit_plugin_events.py` / `tools/audit-plugin-events.ps1`. "
+        "Re-run after wiring events or WIT bindings.",
+        "",
+        "## Summary",
+        "",
+        "| Metric | Count |",
+        "| :--- | ---: |",
+        f"| Defined `*Event` structs | {total} |",
+        f"| Referenced in `pumpkin-core` outside `plugin/api/events` | {fired} |",
+        f"| Defined but **unreferenced / unfired** | {unfired} |",
+        f"| Referenced in Wasm/WIT event bindings (`pumpkin-wasm-host` / `pumpkin-plugin-api`) | {wasm_exposed} |",
+        f"| Guarded by `HotEvent` bitmask | {hot_count} |",
+        "",
+        "> Note: reference detection searches for the event struct identifier across "
+        "`crates/pumpkin-core/src`. Helper-wrapped events (e.g., `fire_block_redstone_event`) "
+        "count the helper file unless callers are inspected directly.",
+        "",
+        "## HotEvent Guarded Events",
+        "",
+        "| Event | Category | Wasm | Call-site files |",
+        "| :--- | :--- | :---: | ---: |",
+    ]
+
+    for ev in entries:
+        if ev.hot:
+            wasm_mark = "yes" if ev.wasm else "no"
+            lines.append(f"| `{ev.name}` | {ev.category} | {wasm_mark} | {ev.hit_count} |")
+
+    lines.extend(
+        [
+            "",
+            "## Unreferenced / Unfired Events",
+            "",
+            "| Event | Category | Wasm | Defined in |",
+            "| :--- | :--- | :---: | :--- |",
+        ]
+    )
+
+    for ev in entries:
+        if ev.hit_count == 0:
+            wasm_mark = "yes" if ev.wasm else "no"
+            lines.append(f"| `{ev.name}` | {ev.category} | {wasm_mark} | `{ev.file}` |")
+
+    lines.extend(
+        [
+            "",
+            "## Referenced Events Without Wasm/WIT Mapping",
+            "",
+            "| Event | Category | Hot | Call-site files |",
+            "| :--- | :--- | :---: | ---: |",
+        ]
+    )
+
+    for ev in entries:
+        if ev.hit_count > 0 and not ev.wasm:
+            hot_mark = "yes" if ev.hot else "no"
+            lines.append(f"| `{ev.name}` | {ev.category} | {hot_mark} | {ev.hit_count} |")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    default_root = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(
+        description="Audit PumpkinPreserve plugin event definitions, call sites, Wasm mappings, and HotEvent guards."
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=default_root,
+        help="Path to the repository root (defaults to parent of tools/).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output markdown path (defaults to <repo-root>/docs/plugin-api-audit.md).",
+    )
+    parser.add_argument(
+        "--stdout",
+        action="store_true",
+        help="Write rendered output to stdout instead of modifying the output file.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary to stdout instead of markdown.",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit non-zero if the existing output file does not match generated markdown.",
+    )
+    args = parser.parse_args(argv)
+
+    repo_root = args.repo_root.resolve()
+    output_path = (
+        args.output.resolve()
+        if args.output is not None
+        else repo_root / "docs" / "plugin-api-audit.md"
+    )
+
+    entries = collect_event_audit(repo_root)
+    total = len(entries)
+    fired = sum(1 for e in entries if e.hit_count > 0)
+    unfired = sum(1 for e in entries if e.hit_count == 0)
+    wasm_exposed = sum(1 for e in entries if e.wasm)
+    hot_count = sum(1 for e in entries if e.hot)
+
+    if args.json:
+        payload = {
+            "summary": {
+                "total": total,
+                "referenced": fired,
+                "unreferenced": unfired,
+                "wasm": wasm_exposed,
+                "hot": hot_count,
+            },
+            "events": [asdict(e) for e in entries],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    rendered = render_markdown(entries)
+
+    if args.stdout:
+        sys.stdout.write(rendered)
+        return 0
+
+    if args.check:
+        if not output_path.is_file():
+            sys.stderr.write(f"Audit report missing: {output_path}\n")
+            return 1
+        existing = output_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if existing != rendered:
+            sys.stderr.write(
+                f"Audit report is out of date: {output_path}. "
+                "Re-run tools/audit_plugin_events.py to refresh.\n"
+            )
+            return 1
+        print(
+            f"OK: {output_path} is up to date "
+            f"({total} events, {fired} referenced, {unfired} unreferenced, {wasm_exposed} wasm, {hot_count} hot)"
+        )
+        return 0
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(rendered, encoding="utf-8", newline="\n")
+    print(
+        f"Wrote {output_path} "
+        f"({total} events, {fired} referenced, {unfired} unreferenced, {wasm_exposed} wasm, {hot_count} hot)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

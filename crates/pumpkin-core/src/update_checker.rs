@@ -36,11 +36,21 @@ impl<'a> ParsedVersion<'a> {
         let trimmed = raw.trim();
         let without_prefix = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
         let (version_and_pre, build) = match without_prefix.split_once('+') {
-            Some((vp, b)) => (vp, Some(b)),
+            Some((vp, b)) => {
+                if b.is_empty() {
+                    return None;
+                }
+                (vp, Some(b))
+            }
             None => (without_prefix, None),
         };
         let (core, pre) = match version_and_pre.split_once('-') {
-            Some((c, p)) => (c, Some(p)),
+            Some((c, p)) => {
+                if p.is_empty() {
+                    return None;
+                }
+                (c, Some(p))
+            }
             None => (version_and_pre, None),
         };
 
@@ -62,16 +72,36 @@ impl<'a> ParsedVersion<'a> {
     }
 }
 
-fn compare_identifiers(a: &str, b: &str) -> Ordering {
-    let mut iter_a = a.split(['.', '-']);
-    let mut iter_b = b.split(['.', '-']);
+fn compare_dot_identifiers(a: &str, b: &str) -> Ordering {
+    let mut iter_a = a.split('.');
+    let mut iter_b = b.split('.');
     loop {
         match (iter_a.next(), iter_b.next()) {
             (Some(part_a), Some(part_b)) => {
                 let ord = match (part_a.parse::<u64>(), part_b.parse::<u64>()) {
                     (Ok(num_a), Ok(num_b)) => num_a.cmp(&num_b),
-                    _ => part_a.cmp(part_b),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => part_a.cmp(part_b),
                 };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
+fn compare_identifiers(a: &str, b: &str) -> Ordering {
+    let mut iter_a = a.split('-');
+    let mut iter_b = b.split('-');
+    loop {
+        match (iter_a.next(), iter_b.next()) {
+            (Some(seg_a), Some(seg_b)) => {
+                let ord = compare_dot_identifiers(seg_a, seg_b);
                 if ord != Ordering::Equal {
                     return ord;
                 }

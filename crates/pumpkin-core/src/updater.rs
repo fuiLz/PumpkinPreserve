@@ -502,22 +502,101 @@ mod tests {
 
     #[test]
     fn is_newer_version_edge_cases() {
+        // Basic core & prefix handling
         assert!(is_newer_version("0.1.0", "0.2.0"));
         assert!(is_newer_version("0.2.0", "v0.2.1"));
         assert!(is_newer_version("v0.2.0", "V1.0.0"));
+        assert!(is_newer_version("  v0.3.1  ", "  0.3.2  "));
+
+        // Short tags (`0.3` / `0.4` / `1`) vs full PumpkinPreserve versions
+        assert!(is_newer_version("0.3", "0.4"));
+        assert!(is_newer_version("0.3", "v0.4"));
+        assert!(is_newer_version("0.3", "0.3.1"));
+        assert!(is_newer_version("0.3", "0.3.1+26.4.1-26.70"));
+        assert!(is_newer_version("0.3.1+26.4.1-26.70", "0.4"));
+        assert!(is_newer_version("0.3.1+26.4.1-26.70", "v0.4"));
+        assert!(is_newer_version("1", "2"));
+        assert!(!is_newer_version("0.3.1+26.4.1-26.70", "0.3"));
+        assert!(!is_newer_version("0.4", "0.3"));
+        assert!(!is_newer_version("0.3", "0.3.0"));
+        assert!(!is_newer_version("0.3.0", "0.3"));
+
+        // Full PumpkinPreserve version with MC version + protocol/build metadata
+        assert!(is_newer_version(
+            "0.3.1+26.4.1-26.70",
+            "0.3.1+26.4.1-26.71"
+        ));
+        assert!(is_newer_version(
+            "0.3.1+26.4.1-26.70",
+            "0.3.1+26.4.1-26.100"
+        ));
+        assert!(is_newer_version(
+            "0.3.1+26.4-26.70",
+            "0.3.1+26.4.1-26.70"
+        ));
+        assert!(is_newer_version(
+            "0.3.1+26.3-26.60",
+            "0.3.1+26.4.1-26.70"
+        ));
+        assert!(is_newer_version(
+            "0.3.1+26.4.1-26.70",
+            "0.3.2+26.4.1-26.70"
+        ));
+        assert!(!is_newer_version(
+            "0.3.1+26.4.1-26.70",
+            "0.3.1+26.4.1-26.70"
+        ));
+        assert!(!is_newer_version(
+            "0.3.1+26.4.1-26.70",
+            "v0.3.1+26.4.1-26.70"
+        ));
+        assert!(!is_newer_version(
+            "0.3.1+26.4.1-26.70",
+            "0.3.1+26.4-26.70"
+        ));
+        assert!(!is_newer_version(
+            "0.3.1+26.4.1-26.70",
+            "0.3.1+26.4.1-26.69"
+        ));
+        assert!(!is_newer_version("0.3.1+26.4.1-26.70", "0.3.1"));
+        assert!(!is_newer_version("0.3.1", "0.3.1+26.4.1-26.70"));
+
+        // Pre-release ordering (SemVer 2.0.0)
+        assert!(is_newer_version("1.0.0-alpha", "1.0.0-alpha.1"));
         assert!(is_newer_version("1.0.0-alpha.1", "1.0.0-alpha.2"));
+        assert!(is_newer_version("1.0.0-alpha.2", "1.0.0-alpha.10"));
+        assert!(is_newer_version("1.0.0-alpha.10", "1.0.0-alpha.beta"));
+        assert!(is_newer_version("1.0.0-1", "1.0.0-alpha"));
         assert!(is_newer_version("1.0.0-alpha.2", "1.0.0-beta.1"));
         assert!(is_newer_version("1.0.0-rc.1", "1.0.0"));
+        assert!(is_newer_version(
+            "0.3.1-rc.1+26.4.1-26.70",
+            "0.3.1+26.4.1-26.70"
+        ));
         assert!(!is_newer_version("1.0.0", "1.0.0-rc.1"));
+        assert!(!is_newer_version("1.0.0-alpha.beta", "1.0.0-alpha.10"));
+        assert!(!is_newer_version("1.0.0-alpha", "1.0.0-1"));
+        assert!(!is_newer_version("1.0.0-rc.1", "1.0.0-rc.1"));
+
+        // Legacy build metadata regression checks
         assert!(is_newer_version("0.2.1+26.3-26.51", "0.2.1+26.3-26.60"));
         assert!(!is_newer_version("0.2.1+26.3-26.60", "0.2.1+26.3-26.51"));
+
+        // Equal, older, and malformed versions
         assert!(!is_newer_version("1.2.3", "1.2.3"));
         assert!(!is_newer_version("1.2.3", "1.2.2"));
         assert!(!is_newer_version("2.0.0", "1.9.9"));
         assert!(!is_newer_version("1.0.0", "nightly"));
         assert!(!is_newer_version("invalid", "1.0.0"));
         assert!(!is_newer_version("1.0.0", "1.2.3.4"));
+        assert!(!is_newer_version("0.3.1", "0.3.2-"));
+        assert!(!is_newer_version("0.3.1", "0.3.2+"));
+        assert!(!is_newer_version("0.3.0-", "0.3.0"));
+        assert!(!is_newer_version("0.3.0+", "0.3.1"));
+        assert!(!is_newer_version("0..3", "0.4"));
+        assert!(!is_newer_version("v", "0.4"));
         assert!(!is_newer_version("", ""));
+        assert!(!is_newer_version("   ", "0.3.1"));
     }
 
     #[test]

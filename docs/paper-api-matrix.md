@@ -4,9 +4,9 @@ Status matrix tracking **functional equivalence** (API renaming allowed) for por
 
 - **Dual-track model**: High-frequency/core plugins should prefer **Native Rust API** (`crates/pumpkin-core/src/plugin/api/`). General plugins can also target **Wasm/WIT `v0.2`** (`crates/pumpkin-plugin-wit/v0.2/`, `crates/pumpkin-wasm-host/`, `crates/pumpkin-plugin-api/`).
 - **Zero-overhead rule**: Hot tick/redstone/physics/packet/entity events must be gated behind `HotEvent` (`crates/pumpkin-core/src/plugin/mod.rs`) and dispatched via `fire_blocking_lazy`.
-- **Native ABI**: `PLUGIN_API_VERSION = 17` (uncommitted bump includes `HotEvent` bitmask and the lock-free `permission_provider` slot on `PluginManager`).
+- **Native ABI**: `PLUGIN_API_VERSION = 17` (includes `HotEvent` bitmask, lock-free `permission_provider` slot on `PluginManager`, `PluginScheduler`, and PDC helpers).
 
-See [plugin-api-audit.md](plugin-api-audit.md) for the auto-generated event coverage report.
+See [plugin-api-audit.md](plugin-api-audit.md) for the auto-generated event coverage report (`tools/audit_plugin_events.py` / `tools/audit-plugin-events.ps1`).
 
 ## 1. Admin, Permissions, Commands, Chat
 
@@ -23,7 +23,7 @@ See [plugin-api-audit.md](plugin-api-audit.md) for the auto-generated event cove
 | Capability (Paper equivalent) | Native status | Wasm/WIT v0.2 status | Notes / Gaps | Priority |
 | :--- | :--- | :--- | :--- | :--- |
 | `BlockBreakEvent` / `BlockPlaceEvent` | Present | Present | Verify cancellation leaves state & drops unchanged | P0 |
-| `BlockMultiPlaceEvent` | Gap (not wired) | Present | `PlacedArgs` has no `player: Arc<Player>` reference | P1 |
+| `BlockMultiPlaceEvent` | Present (`block/placement.rs`) | Present | Fired pre-placement for beds, straw beds, doors, tall plants, tall seagrass, and small dripleaf (gated on `has_handlers`) | P1 |
 | `BlockRedstoneEvent` | Fast-path wired (`HotEvent::BlockRedstone`) | Present | Wired across redstone blocks honoring `cancelled` and `new_current` | P0 |
 | `BlockPhysicsEvent` | Fast-path wired (`HotEvent::BlockPhysics`) | Present | Guarded by `HotEvent` | P0 |
 | `BlockPistonExtendEvent` / `BlockPistonRetractEvent` | Fast-path wired (`HotEvent::BlockPiston*`) | Present | Verify moved-block list & cancel semantics | P0 |
@@ -40,16 +40,16 @@ See [plugin-api-audit.md](plugin-api-audit.md) for the auto-generated event cove
 | :--- | :--- | :--- | :--- | :--- |
 | Custom GUI menus (`InventoryHolder` + click/drag cancel) | Partial | Present | Verify click/drag cancel prevents ghost items on client | P0 |
 | Item metadata (`ItemMeta` -> Data Components) | Present (Data Components) | Partial | Audit lore/custom name/custom model data/enchant helpers | P1 |
-| `PersistentDataContainer` (item/entity/block entity/chunk) | Foundation (`plugin/pdc.rs`) | Gap | `NamespacedKey`, `PdcValue`, `PersistentDataContainer` with `NbtCompound` round-trip (`"pumpkin_pdc"` root key). Attachment hooks on items/entities/block entities/chunks still pending | P0 |
+| `PersistentDataContainer` (item/entity/block entity/chunk) | Present (`plugin/pdc.rs`) | Gap | `NamespacedKey`, `PdcValue`, `PersistentDataContainer` (`"pumpkin_pdc"` root key) with full persisted host helpers: `read/write/update_item_pdc` (`minecraft:custom_data`), `read/write/update_entity_pdc` (`Entity::custom_data` -> `"data"`), `read/write/update_block_entity_pdc` (`World::custom_block_entity_data` -> `"PumpkinCustomData"` with lazy promotion), and `read/write/update_chunk_pdc` (`ChunkData::custom_data` -> `"PumpkinCustomData"` Anvil NBT) | P0 |
 | Service registry (`ServicesManager` / Vault-like economy) | Present (`PluginManager::services` + `ServicePriority`) | Gap | Priority-ordered providers, fallback promotion on unregister/unload, `register_service_with_priority`, `unregister_service`, `get_service_by_type`, `list_services`, `get_service_owner`, and pre-mutation `ServiceRegisterEvent` / `ServiceUnregisterEvent` | P0 |
 
 ## 4. Gameplay, Minigames, Custom Mobs, Quests
 
 | Capability (Paper equivalent) | Native status | Wasm/WIT v0.2 status | Notes / Gaps | Priority |
 | :--- | :--- | :--- | :--- | :--- |
-| Entity spawn/damage/death/target/remove hooks | Present (`HotEvent::EntityRemove`, `HotEvent::EntityTargetLivingEntity`, `HotEvent::ArrowBodyCountChange`) | Present | Respect entity island parallel tick & `Goal::tick_reach` | P1 |
-| Hanging / entity interactions | Present (`HangingPlaceEvent`, `HangingBreakEvent`, `HangingBreakByEntityEvent`, `PlayerNameEntityEvent`) | Present | Wired behind `has_handlers` / `fire_blocking_lazy` | P1 |
-| Villager / mob / dragon / dialog / map / vault hooks | Present (partial) | Present | Wired: `BatToggleSleepEvent`, `EnderDragonChangePhaseEvent`, `EntitySpellCastEvent`, `ExpBottleEvent`, `PigZapEvent`, `SheepDyeWoolEvent` (evoker wololo), `SheepRegrowWoolEvent`, `VillagerAcquireTradeEvent`, `VillagerCareerChangeEvent`, `VillagerReplenishTradeEvent`, `DialogClearEvent`, `MapInitializeEvent`, `BlockDispenseLootEvent` (vault), `EntityPortalEnterEvent`, `PlayerPortalEvent` | P1 |
+| Entity spawn/damage/death/target/combust/remove hooks | Present (`HotEvent::EntityRemove`, `HotEvent::EntityTargetLivingEntity`, `HotEvent::ArrowBodyCountChange`, `EntityCombustEvent`, `EntityCombustByBlockEvent`, `EntityCombustByEntityEvent`) | Present | Respect entity island parallel tick & `Goal::tick_reach`; `EntityCombustEvent` wired on `EntityBase` & `Player` honoring duration; `EntityCombustByBlockEvent` wired in fire/cauldron/lava; `EntityCombustByEntityEvent` wired in Ignite enchantment, lightning, zombie melee, flaming arrow, small fireball, and ender dragon | P1 |
+| Hanging / entity interactions | Present (`HangingPlaceEvent`, `HangingBreakEvent`, `HangingBreakByEntityEvent`, `PlayerNameEntityEvent`, `PlayerArmorStandManipulateEvent`) | Present | Wired behind `has_handlers` / `fire_blocking_lazy` | P1 |
+| Villager / mob / dragon / dialog / map / vault hooks | Present | Present | Wired: `BatToggleSleepEvent`, `EnderDragonChangePhaseEvent`, `EntitySpellCastEvent`, `ExpBottleEvent`, `PigZapEvent`, `SheepDyeWoolEvent` (evoker wololo), `SheepRegrowWoolEvent`, `VillagerAcquireTradeEvent`, `VillagerCareerChangeEvent`, `VillagerReplenishTradeEvent`, `DialogClearEvent`, `MapInitializeEvent`, `BlockDispenseLootEvent` (vault), `VaultDisplayItemEvent`, `EntityPortalEnterEvent`, `PlayerPortalEvent`, `PlayerPreLoginEvent` | P1 |
 | Player attributes, effects, food, exp, gamemode | Present (check parity) | Partial | Audit missing events & mutation helpers | P1 |
 | Scoreboard / BossBar / Title / ActionBar / TabList | Partial | Partial | Verify full Java `26.4.1` packet sync | P1 |
 | World / dimension / teleport / respawn API | Present | Partial | Verify cross-dimension teleport event ordering | P1 |
@@ -59,7 +59,7 @@ See [plugin-api-audit.md](plugin-api-audit.md) for the auto-generated event cove
 
 | Capability (Paper/Folia equivalent) | Native status | Wasm/WIT v0.2 status | Notes / Gaps | Priority |
 | :--- | :--- | :--- | :--- | :--- |
-| Sync global scheduler | `crates/pumpkin-scheduler` (`GlobalScheduler`, `SchedulerService`, `TaskHandle`) | Gap | Domain-agnostic FIFO async future queue. Tick-based delayed/repeating plugin wrappers not yet added | P0 |
+| Sync global scheduler | Present (`crates/pumpkin-scheduler` + `crates/pumpkin-core/src/plugin/scheduler.rs`) | Gap | `PluginScheduler` (`TickScheduler<Arc<Server>>`) provides `run_task`, `run_task_later`, `run_task_timer`, cancellation handles (`PluginTaskHandle`), deterministic same-tick FIFO ordering, re-entrancy safety, panic isolation, and auto-cleanup on plugin unload | P0 |
 | Region / entity-bound scheduler (Folia-like) | Gap / needs design | Gap | Avoid cross-island mutation races during parallel ticks | P1 |
 | Async scheduler (Tokio) | Present | Partial | Enforce non-blocking contract & clean unload cancellation | P1 |
 | `PacketReceivedEvent` / `PacketSentEvent` | Fast-path wired (`HotEvent::*Packet*`) | Present | Guarded with `HotEvent`; warn about re-entrancy & locking | P1 |
@@ -71,20 +71,14 @@ Events left unreferenced intentionally instead of adding fake/dead triggers:
 
 | Event | Reason skipped |
 | :--- | :--- |
-| `BlockMultiPlaceEvent` | `PlacedArgs` in block placement does not provide `player: Arc<Player>` |
 | `DialogShowEvent` | `command/commands/dialog.rs` constructs `DialogNBT`, while `DialogShowEvent.dialog` expects `Dialog` (no conversion helper) |
-| `EntityCombustByBlockEvent` | `EntityBase::set_on_fire` does not receive the combuster `BlockPos` |
-| `EntityCombustByEntityEvent` | `EntityBase::set_on_fire` does not receive the combuster entity ID |
 | `EntityPortalExitEvent` | Portal destination resolution runs asynchronously inside `queue_portal_teleport` without a single synchronous exit hook carrying `from_pos` + `to_pos` |
 | `EntityTargetBlockEvent` | No unified mob block-targeting hook in `MobEntity` |
 | `InventoryBlockStartEvent` | Generic event with no distinct vanilla block operation beyond furnace/brewing events already wired |
-| `PlayerArmorStandManipulateEvent` | `ArmorStandEntity` does not implement `EntityBase::interact` (equipment slot manipulation TODO) |
 | `PlayerExpCooldownChangeEvent` | `Player` has no `take_xp_delay` / exp pickup cooldown field yet |
 | `PlayerHideEntityEvent` | No per-player entity hide API exists in `pumpkin-core` |
-| `PlayerPreLoginEvent` | Login flow currently only fires `PlayerLoginEvent` synchronously in `server/mod.rs` (no separate pre-login hook with `SocketAddr`) |
 | `PlayerShowEntityEvent` | No per-player entity show API exists in `pumpkin-core` |
 | `SculkBloomEvent` | `SculkCatalystBlock` only clears `bloom = false` on tick; mob-death catalyst blooming is not yet implemented |
-| `VaultDisplayItemEvent` | `VaultBlock` has no cycling display-item mechanic yet |
 | `VillagerReputationChangeEvent` | `GossipContainer::add` takes `target: Uuid` without a `World`/entity ID or `Server` handle |
 
 ## Native vs Wasm Guidance
