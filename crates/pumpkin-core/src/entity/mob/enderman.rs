@@ -472,7 +472,8 @@ impl Mob for EndermanEntity {
     }
 
     fn requires_custom_persistence(&self) -> bool {
-        self.get_carried_block().is_some()
+        let entity = self.get_entity();
+        entity.has_vehicle() || entity.is_leashed() || self.get_carried_block().is_some()
     }
 
     fn on_die(&self, _source: Option<&dyn EntityBase>) {
@@ -625,4 +626,62 @@ fn thrown_potion_hurts_water_sensitive(entity: &dyn EntityBase) -> Option<bool> 
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Some(hurts_water_sensitive_entities(&stack))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestWorld;
+    use pumpkin_data::Block;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn enderman_persistence_preserves_vehicle_leash_and_carried_block() -> TestResult {
+        let world = TestWorld::new();
+        let enderman = EndermanEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ENDERMAN,
+        ));
+        assert!(!enderman.requires_custom_persistence());
+
+        // Carrying a block prevents despawn and syncs CARRY_STATE.
+        enderman.get_entity().synched_data.clear_dirty();
+        enderman.set_carried_block(Some(Block::GRASS_BLOCK.default_state.id));
+        assert!(enderman.requires_custom_persistence());
+        assert!(enderman.get_entity().synched_data.is_dirty());
+
+        // NBT round-trip restores carried block and marks synced data dirty.
+        let mut nbt = NbtCompound::new();
+        enderman.mob_write_nbt(&mut nbt);
+        let restored = EndermanEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ENDERMAN,
+        ));
+        restored.get_entity().synched_data.clear_dirty();
+        restored.mob_read_nbt(&nbt);
+        assert_eq!(
+            restored.get_carried_block(),
+            Some(Block::GRASS_BLOCK.default_state.id)
+        );
+        assert!(restored.get_entity().synched_data.is_dirty());
+
+        // Clearing carried block removes persistence unless riding a vehicle.
+        enderman.set_carried_block(None);
+        assert!(!enderman.requires_custom_persistence());
+
+        let boat = crate::entity::r#type::from_type(
+            &EntityType::OAK_BOAT,
+            Vector3::new(0.5, 64.0, 0.5),
+            &world,
+            uuid::Uuid::new_v4(),
+        );
+        enderman.get_entity().set_vehicle(Some(Arc::downgrade(&boat)));
+        assert!(enderman.requires_custom_persistence());
+        enderman.get_entity().set_vehicle(None);
+        assert!(!enderman.requires_custom_persistence());
+        Ok(())
+    }
 }

@@ -335,7 +335,7 @@ impl Mob for SheepEntity {
             .unwrap_or(false);
         let color = nbt.get_byte("Color").unwrap_or(0) as u8;
         let byte = (color & 0x0F) | if sheared { SHEARED_BIT } else { 0 };
-        self.color_and_sheared.store(byte, Ordering::Relaxed);
+        self.set_packed_and_sync(byte);
     }
 
     fn get_mob_entity(&self) -> &MobEntity {
@@ -382,5 +382,47 @@ impl Mob for SheepEntity {
         }
 
         self.animal_interact(player, item_stack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestWorld;
+    use pumpkin_util::math::vector3::Vector3;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn read_nbt_syncs_wool_color_and_sheared_flag() -> TestResult {
+        let world = TestWorld::new();
+        let sheep = SheepEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::SHEEP,
+        ));
+        sheep.mob_init_data_tracker();
+        sheep.get_entity().synched_data.clear_dirty();
+
+        let mut nbt = NbtCompound::new();
+        nbt.put_byte("Color", DyeColor::Cyan.id() as i8);
+        nbt.put_bool("Sheared", true);
+        sheep.mob_read_nbt(&nbt);
+
+        assert_eq!(sheep.get_color(), DyeColor::Cyan.id());
+        assert!(sheep.is_sheared());
+        assert!(sheep.get_entity().synched_data.is_dirty());
+
+        let mut saved = NbtCompound::new();
+        sheep.mob_write_nbt(&mut saved);
+        let restored = SheepEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::SHEEP,
+        ));
+        restored.mob_read_nbt(&saved);
+        assert_eq!(restored.get_color(), DyeColor::Cyan.id());
+        assert!(restored.is_sheared());
+        Ok(())
     }
 }

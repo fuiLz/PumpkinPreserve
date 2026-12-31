@@ -4203,9 +4203,24 @@ impl<T: Mob + Send + 'static> EntityBase for T {
         self.mob_on_rider_positioned(passenger);
     }
 
-    fn get_experience_reward(&self, _killer: Option<&dyn EntityBase>) -> u32 {
-        // TODO: apply enchantment processing like in vanilla
-        Mob::get_base_experience_reward(self)
+    fn get_experience_reward(&self, killer: Option<&dyn EntityBase>) -> u32 {
+        let base = Mob::get_base_experience_reward(self);
+        if base == 0 {
+            return 0;
+        }
+        if let Some(killer) = killer
+            && let Some(living) = killer.get_living_entity()
+        {
+            let weapon = living.weapon_item(killer);
+            if !weapon.is_empty() {
+                return crate::enchantment::EnchantmentHelper::modify_mob_experience(
+                    &weapon,
+                    base as i32,
+                )
+                .max(0) as u32;
+            }
+        }
+        base
     }
 
     fn should_drop_loot(&self) -> bool {
@@ -4241,9 +4256,11 @@ pub trait PathAwareEntity: Mob + Send + Sync {
         !self.get_mob_entity().steered().navigator().is_idle()
     }
 
-    // TODO: implement
     fn is_panicking(&self) -> bool {
-        false
+        let mob = self.get_mob_entity();
+        mob.goals_selector.is_running::<EscapeDangerGoal>()
+            || mob
+                .brain_has_memory_value(crate::entity::ai::brain::memory::types::IS_PANICKING.id())
     }
 }
 
@@ -5058,6 +5075,46 @@ mod lifecycle_tests {
         assert!(adult_in_love);
         assert!(!cooldown_in_love);
         assert!(!baby_in_love);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mob_experience_reward_applies_killer_weapon_processing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::mob::zombie::zombie::ZombieEntity;
+        use pumpkin_data::data_component_impl::EquipmentSlot;
+        use pumpkin_data::item::Item;
+        use pumpkin_data::item_stack::ItemStack;
+
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let zombie = ZombieEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ZOMBIE,
+        ));
+        let killer = ZombieEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(1.5, 64.0, 0.5),
+            &EntityType::ZOMBIE,
+        ));
+        let mut sword = ItemStack::new(1, &Item::DIAMOND_SWORD);
+        sword.enchant(&pumpkin_data::Enchantment::LOOTING, 3);
+        killer
+            .get_mob_entity()
+            .living_entity
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(&EquipmentSlot::MAIN_HAND, sword);
+
+        let base = EntityBase::get_experience_reward(zombie.as_ref(), None);
+        let with_weapon =
+            EntityBase::get_experience_reward(zombie.as_ref(), Some(killer.as_ref()));
+        assert_eq!(base, EntityType::ZOMBIE.experience_reward);
+        assert!(with_weapon >= base);
+
+        world.level.shutdown().await;
         Ok(())
     }
 }

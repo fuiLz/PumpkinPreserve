@@ -162,8 +162,7 @@ impl Animal for CowEntity {
             } else {
                 partner
             };
-            baby.variant
-                .store(parent.variant.load(Ordering::Relaxed), Ordering::Relaxed);
+            baby.set_variant_id(parent.variant.load(Ordering::Relaxed));
         }
         baby
     }
@@ -265,20 +264,11 @@ impl Mob for CowEntity {
     }
 
     fn mob_read_nbt(&self, nbt: &NbtCompound) {
-        if let Some(variant_str) = nbt.get_string("variant")
-            && let Some(id) =
-                self.resolve_dynamic_raw_id("minecraft:cow_variant", variant_str, |n| {
-                    CowVariant::from_name(n).map(|v| u32::from(v.id()))
-                })
-            && let Ok(variant_id) = u8::try_from(id)
-        {
-            self.variant.store(variant_id, Ordering::Relaxed);
+        if let Some(variant_str) = nbt.get_string("variant") {
+            self.mob_set_variant_name(variant_str);
         }
-        if let Some(sound_str) = nbt.get_string("sound_variant")
-            && let Some(sound_variant) = CowSoundVariant::from_name(sound_str)
-        {
-            self.sound_variant
-                .store(sound_variant as u8, Ordering::Relaxed);
+        if let Some(sound_str) = nbt.get_string("sound_variant") {
+            self.mob_set_sound_variant_name(sound_str);
         }
     }
 
@@ -294,5 +284,90 @@ impl Mob for CowEntity {
             return true;
         }
         self.animal_interact(player, item_stack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestWorld;
+    use pumpkin_util::math::vector3::Vector3;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn read_nbt_syncs_variant_and_sound_variant() -> TestResult {
+        let world = TestWorld::new();
+        let cow = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::COW,
+        ));
+        cow.mob_init_data_tracker();
+        cow.get_entity().synched_data.clear_dirty();
+
+        let mut variant_nbt = NbtCompound::new();
+        variant_nbt.put_string("variant", "minecraft:cold".to_string());
+        cow.mob_read_nbt(&variant_nbt);
+        assert_eq!(cow.variant.load(Ordering::Relaxed), CowVariant::Cold.id());
+        assert!(cow.get_entity().synched_data.is_dirty());
+
+        cow.get_entity().synched_data.clear_dirty();
+
+        let mut sound_nbt = NbtCompound::new();
+        sound_nbt.put_string("sound_variant", "minecraft:moody".to_string());
+        cow.mob_read_nbt(&sound_nbt);
+        assert_eq!(
+            cow.sound_variant.load(Ordering::Relaxed),
+            CowSoundVariant::Moody as u8
+        );
+        assert!(cow.get_entity().synched_data.is_dirty());
+
+        let mut round_trip = NbtCompound::new();
+        cow.mob_write_nbt(&mut round_trip);
+        let restored = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::COW,
+        ));
+        restored.mob_read_nbt(&round_trip);
+        assert_eq!(
+            restored.variant.load(Ordering::Relaxed),
+            CowVariant::Cold.id()
+        );
+        assert_eq!(
+            restored.sound_variant.load(Ordering::Relaxed),
+            CowSoundVariant::Moody as u8
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn breed_offspring_inherits_and_syncs_parent_variant() -> TestResult {
+        let world = TestWorld::new();
+        let parent_a = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::COW,
+        ));
+        let parent_b = CowEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(1.5, 64.0, 0.5),
+            &EntityType::COW,
+        ));
+        parent_a.set_variant(CowVariant::Warm);
+        parent_b.set_variant(CowVariant::Warm);
+
+        let baby = parent_a.get_breed_offspring(parent_b.as_ref());
+        let baby_cow = baby
+            .cast_any()
+            .downcast_ref::<CowEntity>()
+            .ok_or("expected CowEntity offspring")?;
+        assert_eq!(
+            baby_cow.variant.load(Ordering::Relaxed),
+            CowVariant::Warm.id()
+        );
+        assert!(baby_cow.get_entity().synched_data.is_dirty());
+        Ok(())
     }
 }

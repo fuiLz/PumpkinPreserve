@@ -114,6 +114,18 @@ impl JavaClient {
                                     return;
                                 }
                             }
+                            if event.action == ActionType::Interact
+                                && event
+                                    .target
+                                    .cast_any()
+                                    .is::<crate::entity::decoration::armor_stand::ArmorStandEntity>(
+                                    )
+                            {
+                                // Java clients send `InteractAt` followed by `Interact` for a
+                                // single right-click; armor stands handle manipulation in
+                                // `InteractAt` with the click offset so skip the duplicate.
+                                return;
+                            }
                             let packet_hand = interact.hand.map_or(0, |hand| hand.0);
                             let Ok(hand) = pumpkin_util::Hand::from_packet_id(packet_hand) else {
                                 return;
@@ -127,10 +139,23 @@ impl JavaClient {
                                 return;
                             }
                             let before = stack.clone();
-                            let native_interaction =
-                                event.target.interact_with_hand(player, &mut stack, hand);
-                            let mut interacted = native_interaction
-                                .unwrap_or_else(|| event.target.interact(player, &mut stack));
+                            let positional_interaction = if event.action == ActionType::InteractAt
+                                && let Some(pos) = interact.target_position
+                            {
+                                event.target.interact_at(player, &mut stack, pos)
+                            } else {
+                                None
+                            };
+                            let (native_interaction, mut interacted) =
+                                if let Some(handled) = positional_interaction {
+                                    (None, handled)
+                                } else {
+                                    let native =
+                                        event.target.interact_with_hand(player, &mut stack, hand);
+                                    let handled = native
+                                        .unwrap_or_else(|| event.target.interact(player, &mut stack));
+                                    (native, handled)
+                                };
                             let item_id = before.item.id;
                             if !interacted {
                                 interacted = server

@@ -1254,7 +1254,11 @@ impl Mob for SulfurCubeEntity {
     }
 
     fn requires_custom_persistence(&self) -> bool {
-        self.has_body_item() || self.is_from_bucket()
+        let entity = self.get_entity();
+        entity.has_vehicle()
+            || entity.is_leashed()
+            || self.has_body_item()
+            || self.is_from_bucket()
     }
 
     fn can_be_leashed(&self) -> bool {

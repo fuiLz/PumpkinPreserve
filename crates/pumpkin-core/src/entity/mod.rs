@@ -742,7 +742,31 @@ pub trait EntityBase: Send + Sync + std::any::Any {
         lightning: &lightning::LightningBoltEntity,
     ) {
         // Vanilla `Entity.thunderHit` hits entities with 5 damage and sets them on fire for 8 seconds.
-        self.set_on_fire_for(8.0);
+        let entity = self.get_entity();
+        if !entity.is_fire_immune() {
+            let mut combust_seconds = 8.0f32;
+            let mut should_combust = true;
+            if let Some(server) = entity.world.load().server.upgrade()
+                && server.plugin_manager.has_handlers::<crate::plugin::api::events::entity::entity_combust_by_entity::EntityCombustByEntityEvent>()
+            {
+                let event = server.plugin_manager.fire_blocking(
+                    &server,
+                    crate::plugin::api::events::entity::entity_combust_by_entity::EntityCombustByEntityEvent::new(
+                        entity.entity_id,
+                        lightning.get_entity().entity_id,
+                        combust_seconds,
+                    ),
+                );
+                if event.cancelled || !event.duration.is_finite() || event.duration <= 0.0 {
+                    should_combust = false;
+                } else {
+                    combust_seconds = event.duration;
+                }
+            }
+            if should_combust {
+                self.set_on_fire_for(combust_seconds);
+            }
+        }
         let cause = lightning.get_cause();
         self.damage_with_context(
             caller,
@@ -1240,10 +1264,21 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     }
 
     /// Called when a player right-clicks this entity with an item.
-    /// Called when a player right-clicks this entity with an item.
     /// Returns true if the interaction was handled.
     fn interact(&self, _player: &Arc<Player>, _item_stack: &mut ItemStack) -> bool {
         false
+    }
+
+    /// Called when a player right-clicks this entity at a specific local offset (Java `InteractAt`).
+    /// Returns `Some(handled)` when the entity handles positional interactions directly, or `None`
+    /// to fall through to `interact_with_hand` / `interact`.
+    fn interact_at(
+        &self,
+        _player: &Arc<Player>,
+        _item_stack: &mut ItemStack,
+        _click_offset: Vector3<f64>,
+    ) -> Option<bool> {
+        None
     }
 
     fn interact_with_hand(
@@ -1265,7 +1300,7 @@ pub trait EntityBase: Send + Sync + std::any::Any {
 
     fn set_on_fire_for_ticks(&self, ticks: u32) {
         let entity = self.get_entity();
-        let ticks = self.get_living_entity().map_or_else(
+        let mut ticks = self.get_living_entity().map_or_else(
             || {
                 entity
                     .world
@@ -1276,18 +1311,31 @@ pub trait EntityBase: Send + Sync + std::any::Any {
             },
             |living| living.burning_ticks(ticks),
         );
-        let mut event = crate::plugin::api::events::entity::entity_combust::EntityCombustEvent::new(
-            entity.entity_id,
-            ticks as f32 / 20.0,
-        );
-        if let Some(server) = entity.world.load().server.upgrade() {
-            event = server.plugin_manager.fire_blocking(&server, event);
-            if event.cancelled {
+        if let Some(server) = entity.world.load().server.upgrade()
+            && server
+                .plugin_manager
+                .has_handlers::<crate::plugin::api::events::entity::entity_combust::EntityCombustEvent>()
+        {
+            let event = server.plugin_manager.fire_blocking(
+                &server,
+                crate::plugin::api::events::entity::entity_combust::EntityCombustEvent::new(
+                    entity.entity_id,
+                    ticks as f32 / 20.0,
+                ),
+            );
+            if event.cancelled || !event.duration_secs.is_finite() || event.duration_secs <= 0.0 {
                 return;
             }
+            let updated_ticks = (event.duration_secs * 20.0).floor();
+            ticks = if updated_ticks >= i32::MAX as f32 {
+                i32::MAX as u32
+            } else {
+                updated_ticks as u32
+            };
         }
-        if entity.fire_ticks.load(Ordering::Relaxed) < ticks as i32 {
-            entity.fire_ticks.store(ticks as i32, Ordering::Relaxed);
+        let target_ticks = i32::try_from(ticks).unwrap_or(i32::MAX);
+        if entity.fire_ticks.load(Ordering::Relaxed) < target_ticks {
+            entity.fire_ticks.store(target_ticks, Ordering::Relaxed);
         }
         // TODO: defrost
     }

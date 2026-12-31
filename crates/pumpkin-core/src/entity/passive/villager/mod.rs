@@ -1697,19 +1697,25 @@ impl Mob for VillagerEntity {
         {
             self.set_villager_data_finalized(true);
         }
-        if let Some(villager_data_nbt) = nbt.get_compound("VillagerData") {
-            let mut data = self
-                .villager_data
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *data = VillagerData::read_nbt(villager_data_nbt, *data);
-        }
-
         if let Some(food) = nbt.get_int("FoodLevel") {
             self.food_level.store(food, Ordering::Relaxed);
         }
         if let Some(xp) = nbt.get_int("Xp") {
             self.xp.store(xp, Ordering::Relaxed);
+        }
+        if let Some(villager_data_nbt) = nbt.get_compound("VillagerData") {
+            let loaded = {
+                let mut data = self
+                    .villager_data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *data = VillagerData::read_nbt(villager_data_nbt, *data);
+                *data
+            };
+            let entity = self.get_entity();
+            entity.set_synced_data(tracked_data::villager::VILLAGER_DATA, loaded);
+            let bedrock_metadata = Self::bedrock_metadata(loaded, self.xp.load(Ordering::Relaxed));
+            entity.send_bedrock_actor_data(&bedrock_metadata);
         }
         if let Some(restock) = nbt.get_long("LastRestock") {
             self.last_restock_time.store(restock, Ordering::Relaxed);
@@ -2255,6 +2261,58 @@ mod tests {
             restored.last_gossip_share_time.load(Ordering::Relaxed),
             12_345
         );
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_nbt_syncs_villager_data_and_preserves_round_trip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&folder);
+        let villager = VillagerEntity::new(Entity::new(
+            world.clone(),
+            pumpkin_util::math::vector3::Vector3::new(0.5, 64.0, 0.5),
+            &pumpkin_data::entity::EntityType::VILLAGER,
+        ));
+        villager.mob_init_data_tracker();
+        villager.get_entity().synched_data.clear_dirty();
+
+        let expected = VillagerData::new(VillagerType::Taiga, VillagerProfession::Librarian, 3);
+        let mut nbt = NbtCompound::new();
+        nbt.put_compound("VillagerData", expected.write_nbt());
+        nbt.put_int("Xp", 80);
+
+        villager.mob_read_nbt(&nbt);
+        let loaded = *villager
+            .villager_data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(loaded.type_enum(), VillagerType::Taiga);
+        assert_eq!(loaded.profession_enum(), VillagerProfession::Librarian);
+        assert_eq!(loaded.level.0, 3);
+        assert_eq!(villager.xp.load(Ordering::Relaxed), 80);
+        assert!(villager.get_entity().synched_data.is_dirty());
+
+        let mut saved = NbtCompound::new();
+        villager.mob_write_nbt(&mut saved);
+        let restored = VillagerEntity::new(Entity::new(
+            world.clone(),
+            pumpkin_util::math::vector3::Vector3::new(0.5, 64.0, 0.5),
+            &pumpkin_data::entity::EntityType::VILLAGER,
+        ));
+        restored.mob_read_nbt(&saved);
+        let restored_data = *restored
+            .villager_data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(restored_data.type_enum(), VillagerType::Taiga);
+        assert_eq!(
+            restored_data.profession_enum(),
+            VillagerProfession::Librarian
+        );
+        assert_eq!(restored_data.level.0, 3);
 
         world.level.shutdown().await;
         Ok(())

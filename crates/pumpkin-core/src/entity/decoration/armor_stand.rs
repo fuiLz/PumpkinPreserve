@@ -6,14 +6,17 @@ use crossbeam::atomic::AtomicCell;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{
     Block,
+    attributes::Attributes,
     damage::DamageType,
-    data_component_impl::{EquipmentSlot, EquipmentType},
+    data_component_impl::{EquipmentSlot, EquipmentType, EquippableImpl},
     entity::{EntityStatus, EntityType},
+    game_event::GameEvent,
     item::Item,
     sound::{Sound, SoundCategory},
     tag::{self, Taggable},
     tracked_data,
 };
+use pumpkin_inventory::entity_equipment::EntityEquipment;
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::{
@@ -252,6 +255,207 @@ impl ArmorStandEntity {
     pub fn unpack_rotation(&self, packed: &PackedRotation) {
         self.rotation.store(packed.to_owned());
         self.sync_pose_data(packed);
+    }
+
+    /// Resolves the clicked equipment slot from a local hit offset relative to the armor stand's
+    /// feet, matching vanilla `ArmorStand.getClickedSlot(Vec3)`.
+    #[must_use]
+    pub fn get_clicked_slot(&self, click_offset: Vector3<f64>) -> EquipmentSlot {
+        let equipment = self
+            .living_entity
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.get_clicked_slot_with_equipment(click_offset, &equipment)
+    }
+
+    fn get_clicked_slot_with_equipment(
+        &self,
+        click_offset: Vector3<f64>,
+        equipment: &EntityEquipment,
+    ) -> EquipmentSlot {
+        let is_small = self.is_small();
+        let scale = self.living_entity.get_attribute_value(&Attributes::SCALE);
+        let scaled_y = if scale > 0.0 {
+            click_offset.y / scale
+        } else {
+            click_offset.y
+        };
+        let y = if is_small { scaled_y * 2.0 } else { scaled_y };
+        let has_item = |slot: &EquipmentSlot| !equipment.get(slot).is_empty();
+
+        if y >= 0.1
+            && y < 0.1 + if is_small { 0.8 } else { 0.45 }
+            && has_item(&EquipmentSlot::FEET)
+        {
+            EquipmentSlot::FEET
+        } else if y >= 0.9 + if is_small { 0.3 } else { 0.0 }
+            && y < 0.9 + if is_small { 1.0 } else { 0.7 }
+            && has_item(&EquipmentSlot::CHEST)
+        {
+            EquipmentSlot::CHEST
+        } else if y >= 0.4
+            && y < 0.4 + if is_small { 1.0 } else { 0.8 }
+            && has_item(&EquipmentSlot::LEGS)
+        {
+            EquipmentSlot::LEGS
+        } else if y >= 1.6 && has_item(&EquipmentSlot::HEAD) {
+            EquipmentSlot::HEAD
+        } else if !has_item(&EquipmentSlot::MAIN_HAND) && has_item(&EquipmentSlot::OFF_HAND) {
+            EquipmentSlot::OFF_HAND
+        } else {
+            EquipmentSlot::MAIN_HAND
+        }
+    }
+
+    /// Handles a player manipulating an equipment slot on this armor stand, optionally using a
+    /// local `click_offset` (from Java `InteractAt`) to choose the slot when clicking empty-handed.
+    ///
+    /// Fires [`crate::plugin::api::events::player::player_armor_stand_manipulate::PlayerArmorStandManipulateEvent`]
+    /// without holding the equipment lock so plugin handlers can inspect state or cancel cleanly.
+    pub fn interact_at_position(
+        &self,
+        player: &std::sync::Arc<crate::entity::player::Player>,
+        item_stack: &mut ItemStack,
+        click_offset: Option<Vector3<f64>>,
+    ) -> bool {
+        let allow_modify = player
+            .abilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allow_modify_world;
+        if self.is_marker()
+            || player.gamemode.load() == pumpkin_util::GameMode::Spectator
+            || !allow_modify
+        {
+            return false;
+        }
+
+        let target_slot = {
+            let equipment = self
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let candidate = if item_stack.is_empty() {
+                if let Some(offset) = click_offset {
+                    let clicked = self.get_clicked_slot_with_equipment(offset, &equipment);
+                    (self.can_use_slot(&clicked)
+                        && !self.is_slot_remove_disabled(&clicked)
+                        && !equipment.get(&clicked).is_empty())
+                    .then_some(clicked)
+                } else {
+                    [
+                        EquipmentSlot::HEAD,
+                        EquipmentSlot::CHEST,
+                        EquipmentSlot::LEGS,
+                        EquipmentSlot::FEET,
+                        EquipmentSlot::MAIN_HAND,
+                        EquipmentSlot::OFF_HAND,
+                    ]
+                    .into_iter()
+                    .find(|slot| {
+                        self.can_use_slot(slot)
+                            && !self.is_slot_remove_disabled(slot)
+                            && !equipment.get(slot).is_empty()
+                    })
+                }
+            } else {
+                let slot = item_stack
+                    .get_data_component::<EquippableImpl>()
+                    .map_or(EquipmentSlot::MAIN_HAND, |eq| eq.slot.clone());
+                self.can_use_slot(&slot).then_some(slot)
+            };
+
+            candidate.filter(|slot| {
+                if equipment.get(slot).is_empty() {
+                    !item_stack.is_empty() && !self.is_slot_place_disabled(slot)
+                } else {
+                    !self.is_slot_remove_disabled(slot) && item_stack.item_count <= 1
+                }
+            })
+        };
+
+        let Some(slot) = target_slot else {
+            return false;
+        };
+
+        let entity = self.get_entity();
+        if let Some(server) = entity.world.load().server.upgrade()
+            && let Some(event) = server.plugin_manager.fire_blocking_lazy(&server, || {
+                crate::plugin::api::events::player::player_armor_stand_manipulate::PlayerArmorStandManipulateEvent {
+                    player: std::sync::Arc::clone(player),
+                    armor_stand_id: entity.entity_id,
+                    slot: slot.get_slot_index() as u8,
+                    cancelled: false,
+                }
+            })
+            && event.cancelled
+        {
+            return false;
+        }
+
+        let (previous, new_equipped) = {
+            let mut equipment = self
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.is_marker() || !self.can_use_slot(&slot) {
+                return false;
+            }
+            let existing_is_empty = equipment.get(&slot).is_empty();
+            if existing_is_empty {
+                if item_stack.is_empty() || self.is_slot_place_disabled(&slot) {
+                    return false;
+                }
+            } else if self.is_slot_remove_disabled(&slot) || item_stack.item_count > 1 {
+                return false;
+            }
+
+            let new_equipped = if item_stack.is_empty() {
+                ItemStack::EMPTY.clone()
+            } else if player.is_creative() {
+                item_stack.copy_with_count(1)
+            } else {
+                let taken = item_stack.copy_with_count(1);
+                item_stack.decrement(1);
+                taken
+            };
+            let previous = equipment.put(&slot, new_equipped.clone());
+            (previous, new_equipped)
+        };
+
+        if !previous.is_empty() && item_stack.is_empty() {
+            *item_stack = previous;
+        } else if !previous.is_empty() && !player.is_creative() {
+            entity
+                .world
+                .load()
+                .drop_stack(&entity.block_pos.load(), previous);
+        }
+
+        let world = entity.world.load();
+        if !new_equipped.is_empty() && !entity.is_silent() {
+            let pos = entity.pos.load();
+            if let Some(equip_sound) = new_equipped
+                .get_data_component::<EquippableImpl>()
+                .and_then(|eq| eq.equip_sound.as_ref())
+            {
+                world.play_sound_event(equip_sound, SoundCategory::Neutral, &pos);
+            } else {
+                world.play_sound(Sound::ItemArmorEquipGeneric, SoundCategory::Neutral, &pos);
+            }
+        }
+        world.emit_game_event_with_context(
+            GameEvent::Equip.name(),
+            entity.pos.load(),
+            &crate::world::game_event::GameEventContext::new(Some(player.as_ref()), None),
+        );
+
+        self.living_entity
+            .send_equipment_changes(&[(slot, new_equipped)]);
+        true
     }
 
     fn break_and_drop_items(&self) {
@@ -550,11 +754,6 @@ impl EntityBase for ArmorStandEntity {
             self.last_hit_time.store(time, Ordering::Relaxed);
         } else {
             Self::spawn_break_particles(entity);
-            world.play_sound(
-                Sound::EntityArmorStandBreak,
-                SoundCategory::Neutral,
-                &entity.block_pos.load().to_f64(),
-            );
             self.break_and_drop_items();
             super::kill_with_damage(self, &self.last_damage, cause);
         }
@@ -567,90 +766,16 @@ impl EntityBase for ArmorStandEntity {
         player: &std::sync::Arc<crate::entity::player::Player>,
         item_stack: &mut ItemStack,
     ) -> bool {
-        let allow_modify = player
-            .abilities
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .allow_modify_world;
-        if self.is_marker()
-            || player.gamemode.load() == pumpkin_util::GameMode::Spectator
-            || !allow_modify
-        {
-            return false;
-        }
+        self.interact_at_position(player, item_stack, None)
+    }
 
-        let target_slot = if item_stack.is_empty() {
-            let equipment = self
-                .living_entity
-                .entity_equipment
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            [
-                EquipmentSlot::HEAD,
-                EquipmentSlot::CHEST,
-                EquipmentSlot::LEGS,
-                EquipmentSlot::FEET,
-                EquipmentSlot::MAIN_HAND,
-                EquipmentSlot::OFF_HAND,
-            ]
-            .into_iter()
-            .find(|slot| {
-                self.can_use_slot(slot)
-                    && !self.is_slot_remove_disabled(slot)
-                    && !equipment.get(slot).is_empty()
-            })
-        } else {
-            let slot = item_stack
-                .get_data_component::<pumpkin_data::data_component_impl::EquippableImpl>()
-                .map_or(EquipmentSlot::MAIN_HAND, |eq| eq.slot.clone());
-            self.can_use_slot(&slot).then_some(slot)
-        };
-
-        let Some(slot) = target_slot else {
-            return false;
-        };
-
-        let (previous, new_equipped) = {
-            let mut equipment = self
-                .living_entity
-                .entity_equipment
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let existing_is_empty = equipment.get(&slot).is_empty();
-            if existing_is_empty {
-                if item_stack.is_empty() || self.is_slot_place_disabled(&slot) {
-                    return false;
-                }
-            } else if self.is_slot_remove_disabled(&slot) || item_stack.item_count > 1 {
-                return false;
-            }
-
-            let new_equipped = if item_stack.is_empty() {
-                ItemStack::EMPTY.clone()
-            } else if player.is_creative() {
-                item_stack.copy_with_count(1)
-            } else {
-                let taken = item_stack.copy_with_count(1);
-                item_stack.decrement(1);
-                taken
-            };
-            let previous = equipment.put(&slot, new_equipped.clone());
-            (previous, new_equipped)
-        };
-
-        if !previous.is_empty() && item_stack.is_empty() {
-            *item_stack = previous;
-        } else if !previous.is_empty() && !player.is_creative() {
-            let entity = self.get_entity();
-            entity
-                .world
-                .load()
-                .drop_stack(&entity.block_pos.load(), previous);
-        }
-
-        self.living_entity
-            .send_equipment_changes(&[(slot, new_equipped)]);
-        true
+    fn interact_at(
+        &self,
+        player: &std::sync::Arc<crate::entity::player::Player>,
+        item_stack: &mut ItemStack,
+        click_offset: Vector3<f64>,
+    ) -> Option<bool> {
+        Some(self.interact_at_position(player, item_stack, Some(click_offset)))
     }
 
     fn get_gravity(&self) -> f64 {
@@ -968,6 +1093,179 @@ mod tests {
         assert!(!stand.is_slot_remove_disabled(&EquipmentSlot::CHEST));
 
         world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clicked_slot_resolves_by_height_for_normal_and_small_stands() -> TestResult {
+        let folder = tempfile::tempdir()?;
+        let world = world(&folder);
+        let stand = ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        ));
+        {
+            let mut equipment = stand
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            equipment.put(&EquipmentSlot::FEET, ItemStack::new(1, &Item::IRON_BOOTS));
+            equipment.put(
+                &EquipmentSlot::LEGS,
+                ItemStack::new(1, &Item::IRON_LEGGINGS),
+            );
+            equipment.put(
+                &EquipmentSlot::CHEST,
+                ItemStack::new(1, &Item::IRON_CHESTPLATE),
+            );
+            equipment.put(&EquipmentSlot::HEAD, ItemStack::new(1, &Item::IRON_HELMET));
+            equipment.put(&EquipmentSlot::OFF_HAND, ItemStack::new(1, &Item::SHIELD));
+        }
+
+        assert!(stand.get_clicked_slot(Vector3::new(0.0, 0.25, 0.0)) == EquipmentSlot::FEET);
+        assert!(stand.get_clicked_slot(Vector3::new(0.0, 0.7, 0.0)) == EquipmentSlot::LEGS);
+        assert!(stand.get_clicked_slot(Vector3::new(0.0, 1.3, 0.0)) == EquipmentSlot::CHEST);
+        assert!(stand.get_clicked_slot(Vector3::new(0.0, 1.75, 0.0)) == EquipmentSlot::HEAD);
+        // Below feet falls back to OFF_HAND when MAIN_HAND is empty.
+        assert!(stand.get_clicked_slot(Vector3::new(0.0, 0.05, 0.0)) == EquipmentSlot::OFF_HAND);
+
+        // Small stand (height 0.9875) doubles y before applying small-stand ranges:
+        // FEET [0.1..0.9), LEGS [0.4..1.4), CHEST [1.2..1.9), HEAD >= 1.6 (above CHEST >= 1.9).
+        stand.set_small(true);
+        assert!(stand.get_clicked_slot(Vector3::new(0.0, 0.2, 0.0)) == EquipmentSlot::FEET);
+        assert!(stand.get_clicked_slot(Vector3::new(0.0, 0.5, 0.0)) == EquipmentSlot::LEGS);
+        assert!(stand.get_clicked_slot(Vector3::new(0.0, 0.7, 0.0)) == EquipmentSlot::CHEST);
+        assert!(stand.get_clicked_slot(Vector3::new(0.0, 0.96, 0.0)) == EquipmentSlot::HEAD);
+
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    struct ManipulateEventHandler {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        last_slot: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        last_stand_id: std::sync::Arc<AtomicI32>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl
+        crate::plugin::EventRwHandler<
+            crate::plugin::api::events::player::PlayerArmorStandManipulateEvent,
+        > for ManipulateEventHandler
+    {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a std::sync::Arc<crate::server::Server>,
+            event: &'a mut crate::plugin::api::events::player::PlayerArmorStandManipulateEvent,
+        ) -> crate::plugin::BoxFuture<'a, ()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.last_slot.store(event.slot, Ordering::Relaxed);
+            self.last_stand_id
+                .store(event.armor_stand_id, Ordering::Relaxed);
+            if self.cancel.load(Ordering::Relaxed) {
+                event.cancelled = true;
+            }
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interact_fires_manipulate_event_and_respects_cancellation() -> TestResult {
+        use crate::entity::ai::test_support;
+        use crate::plugin::EventPriority;
+        use pumpkin_data::dimension::Dimension;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Stander")?;
+
+        let stand = ArmorStandEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::ARMOR_STAND,
+        ));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last_slot = Arc::new(AtomicU8::new(u8::MAX));
+        let last_stand_id = Arc::new(AtomicI32::new(-1));
+        let cancel = Arc::new(AtomicBool::new(true));
+
+        server.plugin_manager.register_blocking(
+            Arc::new(ManipulateEventHandler {
+                calls: calls.clone(),
+                last_slot: last_slot.clone(),
+                last_stand_id: last_stand_id.clone(),
+                cancel: cancel.clone(),
+            }),
+            EventPriority::Normal,
+            Some("test_armor_stand_manipulate".to_string()),
+        );
+
+        // Cancelled equip leaves stand empty and player stack intact.
+        let mut helmet = ItemStack::new(1, &Item::DIAMOND_HELMET);
+        assert!(!stand.interact_at_position(&player, &mut helmet, None));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            last_slot.load(Ordering::Relaxed),
+            EquipmentSlot::HEAD.get_slot_index() as u8
+        );
+        assert_eq!(
+            last_stand_id.load(Ordering::Relaxed),
+            stand.get_entity().entity_id
+        );
+        assert_eq!(helmet.item.id, Item::DIAMOND_HELMET.id);
+        assert!(
+            stand
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&EquipmentSlot::HEAD)
+                .is_empty()
+        );
+
+        // Allowed equip places helmet on HEAD and empties player hand.
+        cancel.store(false, Ordering::Relaxed);
+        assert!(stand.interact_at_position(&player, &mut helmet, None));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(helmet.is_empty());
+        assert_eq!(
+            stand
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&EquipmentSlot::HEAD)
+                .item
+                .id,
+            Item::DIAMOND_HELMET.id
+        );
+
+        // Clicking at head height with an empty hand removes the helmet back to player hand.
+        let mut empty_hand = ItemStack::EMPTY.clone();
+        assert!(stand.interact_at_position(
+            &player,
+            &mut empty_hand,
+            Some(Vector3::new(0.0, 1.75, 0.0)),
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(empty_hand.item.id, Item::DIAMOND_HELMET.id);
+        assert!(
+            stand
+                .living_entity
+                .entity_equipment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&EquipmentSlot::HEAD)
+                .is_empty()
+        );
+
+        server.shutdown().await;
         Ok(())
     }
 }

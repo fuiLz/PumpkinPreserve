@@ -196,8 +196,7 @@ impl Animal for ChickenEntity {
             } else {
                 partner
             };
-            baby.variant
-                .store(parent.variant.load(Ordering::Relaxed), Ordering::Relaxed);
+            baby.set_variant_id(parent.variant.load(Ordering::Relaxed));
         }
         baby
     }
@@ -309,20 +308,11 @@ impl Mob for ChickenEntity {
         if let Some(egg_lay_time) = nbt.get_int("EggLayTime") {
             self.egg_lay_time.store(egg_lay_time, Ordering::Relaxed);
         }
-        if let Some(variant_str) = nbt.get_string("variant")
-            && let Some(id) =
-                self.resolve_dynamic_raw_id("minecraft:chicken_variant", variant_str, |n| {
-                    ChickenVariant::from_name(n).map(|v| u32::from(v.id()))
-                })
-            && let Ok(variant_id) = u8::try_from(id)
-        {
-            self.variant.store(variant_id, Ordering::Relaxed);
+        if let Some(variant_str) = nbt.get_string("variant") {
+            self.mob_set_variant_name(variant_str);
         }
-        if let Some(sound_str) = nbt.get_string("sound_variant")
-            && let Some(sound_variant) = ChickenSoundVariant::from_name(sound_str)
-        {
-            self.sound_variant
-                .store(sound_variant as u8, Ordering::Relaxed);
+        if let Some(sound_str) = nbt.get_string("sound_variant") {
+            self.mob_set_sound_variant_name(sound_str);
         }
     }
 
@@ -400,5 +390,98 @@ impl Mob for ChickenEntity {
 
     fn mob_interact(&self, player: &Arc<Player>, item_stack: &mut ItemStack) -> bool {
         self.animal_interact(player, item_stack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestWorld;
+    use pumpkin_util::math::vector3::Vector3;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn read_nbt_syncs_variant_sound_and_round_trips_fields() -> TestResult {
+        let world = TestWorld::new();
+        let chicken = ChickenEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::CHICKEN,
+        ));
+        chicken.mob_init_data_tracker();
+        chicken.get_entity().synched_data.clear_dirty();
+
+        let mut variant_nbt = NbtCompound::new();
+        variant_nbt.put_string("variant", "minecraft:cold".to_string());
+        variant_nbt.put_bool("IsChickenJockey", true);
+        variant_nbt.put_int("EggLayTime", 4321);
+        chicken.mob_read_nbt(&variant_nbt);
+        assert_eq!(
+            chicken.variant.load(Ordering::Relaxed),
+            ChickenVariant::Cold.id()
+        );
+        assert!(chicken.is_chicken_jockey());
+        assert_eq!(chicken.egg_lay_time.load(Ordering::Relaxed), 4321);
+        assert!(chicken.get_entity().synched_data.is_dirty());
+
+        chicken.get_entity().synched_data.clear_dirty();
+
+        let mut sound_nbt = NbtCompound::new();
+        sound_nbt.put_string("sound_variant", "minecraft:picky".to_string());
+        chicken.mob_read_nbt(&sound_nbt);
+        assert_eq!(
+            chicken.sound_variant.load(Ordering::Relaxed),
+            ChickenSoundVariant::Picky as u8
+        );
+        assert!(chicken.get_entity().synched_data.is_dirty());
+
+        let mut saved = NbtCompound::new();
+        chicken.mob_write_nbt(&mut saved);
+        let restored = ChickenEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::CHICKEN,
+        ));
+        restored.mob_read_nbt(&saved);
+        assert_eq!(
+            restored.variant.load(Ordering::Relaxed),
+            ChickenVariant::Cold.id()
+        );
+        assert_eq!(
+            restored.sound_variant.load(Ordering::Relaxed),
+            ChickenSoundVariant::Picky as u8
+        );
+        assert_eq!(restored.egg_lay_time.load(Ordering::Relaxed), 4321);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn breed_offspring_inherits_and_syncs_parent_variant() -> TestResult {
+        let world = TestWorld::new();
+        let parent_a = ChickenEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::CHICKEN,
+        ));
+        let parent_b = ChickenEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(1.5, 64.0, 0.5),
+            &EntityType::CHICKEN,
+        ));
+        parent_a.set_variant(ChickenVariant::Warm);
+        parent_b.set_variant(ChickenVariant::Warm);
+
+        let baby = parent_a.get_breed_offspring(parent_b.as_ref());
+        let baby_chicken = baby
+            .cast_any()
+            .downcast_ref::<ChickenEntity>()
+            .ok_or("expected ChickenEntity offspring")?;
+        assert_eq!(
+            baby_chicken.variant.load(Ordering::Relaxed),
+            ChickenVariant::Warm.id()
+        );
+        assert!(baby_chicken.get_entity().synched_data.is_dirty());
+        Ok(())
     }
 }

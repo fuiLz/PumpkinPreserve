@@ -491,13 +491,12 @@ impl Mob for CatEntity {
         if let Some(sound_str) = nbt.get_string("sound_variant")
             && let Some(sound_variant) = CatSoundVariant::from_name(sound_str)
         {
-            self.sound_variant
-                .store(sound_variant as u8, Ordering::Relaxed);
+            self.set_sound_variant(sound_variant);
         }
         if let Some(collar) = nbt.get_byte("CollarColor") {
-            self.collar_color.store(collar as u8, Ordering::Relaxed);
+            self.set_collar_color(collar as u8);
         } else if let Some(collar_int) = nbt.get_int("CollarColor") {
-            self.collar_color.store(collar_int as u8, Ordering::Relaxed);
+            self.set_collar_color(collar_int as u8);
         }
     }
 
@@ -920,5 +919,44 @@ impl Goal for CatTemptGoal {
 
     fn controls(&self) -> Controls {
         self.tempt_goal.controls()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestWorld;
+    use pumpkin_util::math::vector3::Vector3;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn read_nbt_syncs_collar_color_and_sound_variant() -> TestResult {
+        let world = TestWorld::new();
+        let cat = CatEntity::new(Entity::new(
+            world.clone(),
+            Vector3::new(0.5, 64.0, 0.5),
+            &EntityType::CAT,
+        ));
+        cat.mob_init_data_tracker();
+        cat.get_entity().synched_data.clear_dirty();
+
+        let mut collar_nbt = NbtCompound::new();
+        collar_nbt.put_byte("CollarColor", 11);
+        cat.mob_read_nbt(&collar_nbt);
+        assert_eq!(cat.get_collar_color(), 11);
+        assert!(cat.get_entity().synched_data.is_dirty());
+
+        cat.get_entity().synched_data.clear_dirty();
+
+        let mut sound_nbt = NbtCompound::new();
+        sound_nbt.put_string("sound_variant", "minecraft:royal".to_string());
+        cat.mob_read_nbt(&sound_nbt);
+        assert_eq!(
+            cat.sound_variant.load(Ordering::Relaxed),
+            CatSoundVariant::Royal as u8
+        );
+        assert!(cat.get_entity().synched_data.is_dirty());
+        Ok(())
     }
 }
