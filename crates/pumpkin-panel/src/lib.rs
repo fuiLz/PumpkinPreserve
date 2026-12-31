@@ -13,8 +13,9 @@ pub mod ws;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, RawQuery, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, RawQuery, Request, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use pumpkin_config::PanelConfig;
@@ -25,10 +26,11 @@ use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing::{error, info};
 
-use crate::auth::{AuthManager, SESSION_COOKIE_NAME, hash_pbkdf2_password};
+use crate::auth::{AuthManager, extract_client_ip, generate_access_token, hash_pbkdf2_password};
 use crate::config_api::ConfigSummary;
 use crate::logs::LogBuffer;
 use crate::metrics::MetricsCollector;
@@ -182,8 +184,130 @@ fn upload_body_limit_bytes(max_upload_mb: u64) -> usize {
     usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
+fn is_https_request(headers: &HeaderMap) -> bool {
+    let header_is_https = |name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| {
+                s.trim()
+                    .as_bytes()
+                    .get(..8)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+            })
+    };
+    header_is_https(header::ORIGIN)
+        || header_is_https(header::REFERER)
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+fn insert_set_cookie(resp: &mut Response, cookie_header: &str) {
+    if let Ok(val) = HeaderValue::from_str(cookie_header) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+}
+
+fn parse_overwrite_flag(raw_query: Option<&str>) -> bool {
+    matches!(
+        query_param(raw_query, "overwrite")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn rate_limited_response(remaining: Duration) -> Response {
+    let retry_after = remaining
+        .as_secs()
+        .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+        .max(1);
+    let mut resp = json_status(
+        StatusCode::TOO_MANY_REQUESTS,
+        &json!({
+            "error": format!("Too many failed attempts; please try again in {retry_after}s"),
+            "retry_after_secs": retry_after,
+        }),
+    );
+    if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
+fn cors_preflight_response(auth: &AuthManager, headers: &HeaderMap) -> Response {
+    if !auth.is_cors_origin_allowed(headers) {
+        let mut resp = json_status(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "CORS origin not allowed" }),
+        );
+        apply_security_and_cors_headers(auth, headers, &mut resp);
+        return resp;
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    let resp_headers = resp.headers_mut();
+    resp_headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+    );
+    resp_headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type"),
+    );
+    apply_security_and_cors_headers(auth, headers, &mut resp);
+    resp
+}
+
+fn apply_security_and_cors_headers(
+    auth: &AuthManager,
+    req_headers: &HeaderMap,
+    resp: &mut Response,
+) {
+    let resp_headers = resp.headers_mut();
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    resp_headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    if req_headers.contains_key(header::ORIGIN) {
+        resp_headers.append(header::VARY, HeaderValue::from_static("Origin"));
+        if auth.is_cors_origin_allowed(req_headers)
+            && let Some(origin) = req_headers.get(header::ORIGIN).cloned()
+        {
+            resp_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            resp_headers.insert(
+                header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                HeaderValue::from_static("true"),
+            );
+        }
+    }
+}
+
+async fn cors_and_security_middleware(
+    State(state): State<Arc<PanelState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let req_headers = req.headers().clone();
+    if req.method() == Method::OPTIONS {
+        return cors_preflight_response(&state.auth, &req_headers);
+    }
+    let mut resp = next.run(req).await;
+    apply_security_and_cors_headers(&state.auth, &req_headers, &mut resp);
+    resp
+}
+
 fn build_router(state: Arc<PanelState>) -> Router {
     let upload_limit = upload_body_limit_bytes(state.config.max_upload_mb);
+    let middleware_state = Arc::clone(&state);
     Router::new()
         .route("/", get(serve_index))
         .route("/assets/style.css", get(serve_css))
@@ -192,6 +316,8 @@ fn build_router(state: Arc<PanelState>) -> Router {
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/logout", post(api_auth_logout))
         .route("/api/auth/password", post(api_auth_set_password))
+        .route("/api/auth/rotate-session", post(api_auth_rotate_session))
+        .route("/api/auth/rotate-token", post(api_auth_rotate_token))
         .route("/api/metrics", get(api_metrics))
         .route("/api/server/action", post(api_server_action))
         .route("/api/rpc", post(api_rpc))
@@ -223,6 +349,10 @@ fn build_router(state: Arc<PanelState>) -> Router {
         .route("/api/tasks", get(api_tasks_list).post(api_tasks_upsert))
         .route("/api/tasks/delete", delete(api_tasks_delete))
         .route("/ws/console", get(api_ws_console))
+        .layer(middleware::from_fn_with_state(
+            middleware_state,
+            cors_and_security_middleware,
+        ))
         .with_state(state)
 }
 
@@ -249,14 +379,18 @@ async fn serve_js() -> Response {
         .into_response()
 }
 
-fn check_auth(state: &PanelState, headers: &HeaderMap, is_mutating: bool) -> Result<(), Response> {
-    if !state.auth.validate_host_and_origin(headers, is_mutating) {
+fn check_auth_with_manager(
+    auth: &AuthManager,
+    headers: &HeaderMap,
+    is_mutating: bool,
+) -> Result<(), Response> {
+    if !auth.validate_host_and_origin(headers, is_mutating) {
         return Err(json_status(
             StatusCode::FORBIDDEN,
             &json!({ "error": "Invalid Host or Origin header" }),
         ));
     }
-    if !state.auth.is_authenticated(headers) {
+    if !auth.is_authenticated(headers) {
         return Err(json_status(
             StatusCode::UNAUTHORIZED,
             &json!({ "error": "Unauthorized" }),
@@ -265,7 +399,17 @@ fn check_auth(state: &PanelState, headers: &HeaderMap, is_mutating: bool) -> Res
     Ok(())
 }
 
+fn check_auth(state: &PanelState, headers: &HeaderMap, is_mutating: bool) -> Result<(), Response> {
+    check_auth_with_manager(&state.auth, headers, is_mutating)
+}
+
 async fn api_auth_status(State(state): State<Arc<PanelState>>, headers: HeaderMap) -> Response {
+    if !state.auth.validate_host_and_origin(&headers, false) {
+        return json_status(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "Invalid Host or Origin header" }),
+        );
+    }
     let authenticated = state.auth.is_authenticated(&headers);
     json_ok(&json!({
         "authenticated": authenticated,
@@ -295,26 +439,22 @@ async fn api_auth_login(
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    if state.auth.is_rate_limited(addr.ip()) {
-        return json_status(
-            StatusCode::TOO_MANY_REQUESTS,
-            &json!({ "error": "Too many failed attempts; please try again in 1 minute" }),
-        );
+    let client_ip = extract_client_ip(addr.ip(), &headers, false);
+    if let Some(remaining) = state.auth.rate_limit_remaining(client_ip) {
+        return rate_limited_response(remaining);
     }
     if !state.auth.verify_secret(req.secret.trim()) {
-        state.auth.record_failure(addr.ip());
+        state.auth.record_failure(client_ip);
         return json_status(
             StatusCode::UNAUTHORIZED,
             &json!({ "error": "Invalid token or password" }),
         );
     }
-    state.auth.clear_failures(addr.ip());
+    state.auth.clear_failures(client_ip);
     let cookie_val = state.auth.create_session_cookie_value();
-    let cookie = format!("{SESSION_COOKIE_NAME}={cookie_val}; HttpOnly; SameSite=Strict; Path=/");
+    let cookie = AuthManager::build_session_cookie_header(&cookie_val, is_https_request(&headers));
     let mut resp = json_ok(&json!({ "ok": true }));
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, val);
-    }
+    insert_set_cookie(&mut resp, &cookie);
     resp
 }
 
@@ -325,11 +465,10 @@ async fn api_auth_logout(State(state): State<Arc<PanelState>>, headers: HeaderMa
             &json!({ "error": "Invalid Host or Origin header" }),
         );
     }
-    let cookie = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    let _ = state.auth.revoke_session_from_headers(&headers);
+    let cookie = AuthManager::build_clear_session_cookie_header(is_https_request(&headers));
     let mut resp = json_ok(&json!({ "ok": true }));
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, val);
-    }
+    insert_set_cookie(&mut resp, &cookie);
     resp
 }
 
@@ -356,14 +495,64 @@ async fn api_auth_set_password(
             &json!({ "error": "Password must be at least 8 characters long" }),
         );
     }
+    if req.password.len() > 1024 {
+        return json_status(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "Password must be at most 1024 bytes long" }),
+        );
+    }
     let hashed = hash_pbkdf2_password(&req.password);
     match config_api::save_panel_password_hash(&state.server_root, &hashed) {
         Ok(()) => {
             state.auth.update_password_hash(hashed);
-            json_ok(&json!({ "ok": true }))
+            let cookie_val = state.auth.create_session_cookie_value();
+            let cookie =
+                AuthManager::build_session_cookie_header(&cookie_val, is_https_request(&headers));
+            let mut resp = json_ok(&json!({ "ok": true }));
+            insert_set_cookie(&mut resp, &cookie);
+            resp
         }
         Err(err) => json_status(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err })),
     }
+}
+
+async fn api_auth_rotate_session(
+    State(state): State<Arc<PanelState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, true) {
+        return resp;
+    }
+    let Some(new_cookie_val) = state.auth.rotate_session_from_headers(&headers) else {
+        return json_status(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "No active session cookie to rotate" }),
+        );
+    };
+    let cookie =
+        AuthManager::build_session_cookie_header(&new_cookie_val, is_https_request(&headers));
+    let mut resp = json_ok(&json!({ "ok": true }));
+    insert_set_cookie(&mut resp, &cookie);
+    resp
+}
+
+async fn api_auth_rotate_token(
+    State(state): State<Arc<PanelState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, true) {
+        return resp;
+    }
+    let new_token = generate_access_token();
+    if let Err(err) = config_api::save_panel_token(&state.server_root, &new_token) {
+        return json_status(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": err }));
+    }
+    state.auth.update_access_token(new_token.clone());
+    let cookie_val = state.auth.create_session_cookie_value();
+    let cookie = AuthManager::build_session_cookie_header(&cookie_val, is_https_request(&headers));
+    let mut resp = json_ok(&json!({ "ok": true, "token": new_token }));
+    insert_set_cookie(&mut resp, &cookie);
+    resp
 }
 
 async fn api_metrics(State(state): State<Arc<PanelState>>, headers: HeaderMap) -> Response {
@@ -548,9 +737,7 @@ async fn api_files_write(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match files::resolve_sandboxed_path(&state.server_root, &req.path)
-        .and_then(|p| files::write_bytes_atomic(&p, req.content.as_bytes()))
-    {
+    match files::write_text_file(&state.server_root, &req.path, &req.content) {
         Ok(()) => json_ok(&json!({ "ok": true })),
         Err(err) => json_status(StatusCode::BAD_REQUEST, &json!({ "error": err })),
     }
@@ -573,11 +760,17 @@ async fn api_files_upload(
         );
     }
     let path = query_param(raw.as_deref(), "path");
-    match files::resolve_sandboxed_path(&state.server_root, &path)
-        .and_then(|p| files::write_bytes_atomic(&p, &body))
-    {
+    let allow_overwrite = parse_overwrite_flag(raw.as_deref());
+    match files::write_uploaded_file(&state.server_root, &path, &body, max_bytes, allow_overwrite) {
         Ok(()) => json_ok(&json!({ "ok": true, "bytes": body.len() })),
-        Err(err) => json_status(StatusCode::BAD_REQUEST, &json!({ "error": err })),
+        Err(err) => {
+            let status = if err.contains("already exists") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_status(status, &json!({ "error": err }))
+        }
     }
 }
 
@@ -598,10 +791,8 @@ async fn api_files_mkdir(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match files::resolve_sandboxed_path(&state.server_root, &req.path)
-        .and_then(|p| std::fs::create_dir_all(p).map_err(|e| format!("Failed to create directory: {e}")))
-    {
-        Ok(()) => json_ok(&json!({ "ok": true })),
+    match files::create_sandboxed_dir(&state.server_root, &req.path) {
+        Ok(_) => json_ok(&json!({ "ok": true })),
         Err(err) => json_status(StatusCode::BAD_REQUEST, &json!({ "error": err })),
     }
 }
@@ -803,11 +994,158 @@ async fn api_ws_console(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::SESSION_COOKIE_NAME;
+    use std::net::Ipv4Addr;
+
+    fn local_auth() -> AuthManager {
+        AuthManager::new(
+            "secret-access-token".to_string(),
+            String::new(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 25590)),
+            false,
+        )
+    }
 
     #[test]
     fn upload_body_limit_scales_and_clamps() {
         assert_eq!(upload_body_limit_bytes(0), 0);
         assert_eq!(upload_body_limit_bytes(256), 256 * 1024 * 1024);
         assert_eq!(upload_body_limit_bytes(u64::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn overwrite_flag_and_https_detection_parse_safely() {
+        assert!(!parse_overwrite_flag(None));
+        assert!(!parse_overwrite_flag(Some("path=foo.txt")));
+        assert!(!parse_overwrite_flag(Some("path=foo.txt&overwrite=false")));
+        assert!(parse_overwrite_flag(Some("path=foo.txt&overwrite=true")));
+        assert!(parse_overwrite_flag(Some("overwrite=1&path=foo.txt")));
+        assert!(parse_overwrite_flag(Some("overwrite=YES")));
+
+        let mut headers = HeaderMap::new();
+        assert!(!is_https_request(&headers));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:25590"));
+        assert!(!is_https_request(&headers));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("HTTPS://panel.example.com"),
+        );
+        assert!(is_https_request(&headers));
+
+        let mut xfp = HeaderMap::new();
+        xfp.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        assert!(is_https_request(&xfp));
+    }
+
+    #[test]
+    fn rate_limit_response_sets_429_and_retry_after() {
+        let resp = rate_limited_response(Duration::from_millis(12_300));
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+            Some("13")
+        );
+
+        let min_resp = rate_limited_response(Duration::from_millis(10));
+        assert_eq!(
+            min_resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn auth_and_csrf_boundary_enforces_host_origin_and_revocation() {
+        let auth = local_auth();
+        let cookie_val = auth.create_session_cookie_value();
+        let cookie_hdr = HeaderValue::from_str(&format!("{SESSION_COOKIE_NAME}={cookie_val}")).unwrap();
+
+        // Missing Host is rejected (DNS rebinding guard)
+        let mut missing_host = HeaderMap::new();
+        missing_host.insert(header::COOKIE, cookie_hdr.clone());
+        assert_eq!(
+            check_auth_with_manager(&auth, &missing_host, false).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Cross-origin mutating request is rejected even with valid session cookie
+        let mut cross_origin = HeaderMap::new();
+        cross_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:25590"));
+        cross_origin.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        cross_origin.insert(header::COOKIE, cookie_hdr.clone());
+        assert_eq!(
+            check_auth_with_manager(&auth, &cross_origin, true).unwrap_err().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Same-origin mutating request with active session succeeds
+        let mut valid_mutating = HeaderMap::new();
+        valid_mutating.insert(header::HOST, HeaderValue::from_static("127.0.0.1:25590"));
+        valid_mutating.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:25590"));
+        valid_mutating.insert(header::COOKIE, cookie_hdr);
+        assert!(check_auth_with_manager(&auth, &valid_mutating, true).is_ok());
+
+        // Revoking session immediately invalidates subsequent requests
+        assert!(auth.revoke_session_from_headers(&valid_mutating));
+        assert_eq!(
+            check_auth_with_manager(&auth, &valid_mutating, true).unwrap_err().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn cors_middleware_allows_same_origin_and_blocks_cross_origin() {
+        let auth = local_auth();
+
+        // Same-origin preflight succeeds and echoes origin without wildcard
+        let mut same_origin = HeaderMap::new();
+        same_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:25590"));
+        same_origin.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:25590"));
+        let preflight = cors_preflight_response(&auth, &same_origin);
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:25590")
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+
+        // Cross-origin preflight is blocked with 403 and emits no ACAO header
+        let mut cross_origin = HeaderMap::new();
+        cross_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:25590"));
+        cross_origin.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:9999"));
+        let blocked = cors_preflight_response(&auth, &cross_origin);
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+        assert!(blocked.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert!(blocked.headers().get(header::VARY).is_some());
+
+        // Normal response with cross-origin Origin header does not receive ACAO
+        let mut normal_resp = json_ok(&json!({ "ok": true }));
+        apply_security_and_cors_headers(&auth, &cross_origin, &mut normal_resp);
+        assert!(normal_resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert_eq!(
+            normal_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
     }
 }
