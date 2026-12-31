@@ -12,6 +12,7 @@ use soul_fire::SoulFireBlock;
 use crate::block::blocks::fire::fire::FireBlock;
 use crate::block::{BlockBehaviour, CanPlaceAtArgs, OnEntityCollisionArgs};
 use crate::entity::EntityBase;
+use crate::plugin::api::events::entity::entity_combust_by_block::EntityCombustByBlockEvent;
 use crate::world::World;
 use crate::world::portal::nether::NetherPortal;
 use pumpkin_data::damage::DamageType;
@@ -133,7 +134,29 @@ impl FireBlockBase {
 
             // Apply fire ticks
             if base_entity.fire_ticks.load(Ordering::Relaxed) >= 0 {
-                args.entity.set_on_fire_for(8.0);
+                let mut duration = 8.0f32;
+                if let Some(server) = args.world.server.upgrade()
+                    && server
+                        .plugin_manager
+                        .has_handlers::<EntityCombustByBlockEvent>()
+                {
+                    let event = server.plugin_manager.fire_blocking(
+                        &server,
+                        EntityCombustByBlockEvent::new(
+                            base_entity.entity_id,
+                            *args.position,
+                            duration,
+                        ),
+                    );
+                    if event.cancelled {
+                        duration = 0.0;
+                    } else {
+                        duration = event.duration;
+                    }
+                }
+                if duration.is_finite() && duration > 0.0 {
+                    args.entity.set_on_fire_for(duration);
+                }
             }
 
             // Regular fire vs soul fire damage

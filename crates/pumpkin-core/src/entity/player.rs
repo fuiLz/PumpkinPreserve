@@ -9794,6 +9794,25 @@ impl EntityBase for Player {
         } else {
             ticks
         };
+        let ticks = if let Some(server) = entity.world.load().server.upgrade()
+            && server
+                .plugin_manager
+                .has_handlers::<crate::plugin::api::events::entity::entity_combust::EntityCombustEvent>()
+        {
+            let event = server.plugin_manager.fire_blocking(
+                &server,
+                crate::plugin::api::events::entity::entity_combust::EntityCombustEvent::new(
+                    entity.entity_id,
+                    ticks as f32 / 20.0,
+                ),
+            );
+            if event.cancelled || !event.duration_secs.is_finite() || event.duration_secs <= 0.0 {
+                return;
+            }
+            (event.duration_secs * 20.0).floor() as u32
+        } else {
+            ticks
+        };
         if entity.fire_ticks.load(Ordering::Relaxed) < ticks as i32 {
             entity.fire_ticks.store(ticks as i32, Ordering::Relaxed);
         }
@@ -11770,5 +11789,77 @@ mod tests {
         write_last_death_location(&mut nbt, &"Not A Valid Dimension!".to_string(), &pos);
 
         assert_eq!(read_last_death_location(&nbt), None);
+    }
+
+    struct PlayerCombustHandler {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        override_duration_bits: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl crate::plugin::EventRwHandler<crate::plugin::api::events::entity::entity_combust::EntityCombustEvent>
+        for PlayerCombustHandler
+    {
+        fn handle<'a>(
+            &'a self,
+            _server: &'a Arc<crate::server::Server>,
+            event: &'a mut crate::plugin::api::events::entity::entity_combust::EntityCombustEvent,
+        ) -> crate::plugin::BoxFuture<'a, ()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.cancel.load(Ordering::Relaxed) {
+                event.cancelled = true;
+            } else {
+                let bits = self.override_duration_bits.load(Ordering::Relaxed);
+                if bits != 0 {
+                    event.duration_secs = f32::from_bits(bits);
+                }
+            }
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn player_set_on_fire_fires_combust_event_and_honors_duration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::EntityBase;
+        use crate::entity::ai::test_support;
+        use crate::plugin::EventPriority;
+        use pumpkin_data::dimension::Dimension;
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let (player, _peer) = test_support::java_sound_recipient(&server, &world, "Burner")?;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(true));
+        let override_duration_bits = Arc::new(AtomicU32::new(0));
+
+        server.plugin_manager.register_blocking(
+            Arc::new(PlayerCombustHandler {
+                calls: calls.clone(),
+                cancel: cancel.clone(),
+                override_duration_bits: override_duration_bits.clone(),
+            }),
+            EventPriority::Normal,
+            Some("test_player_combust".to_string()),
+        );
+
+        // Cancelled event leaves player unlit.
+        assert_eq!(player.get_entity().fire_ticks.load(Ordering::Relaxed), -1);
+        player.set_on_fire_for_ticks(100);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(player.get_entity().fire_ticks.load(Ordering::Relaxed), -1);
+
+        // Allowed event with mutated duration (2.5s -> 50 ticks) updates fire_ticks.
+        cancel.store(false, Ordering::Relaxed);
+        override_duration_bits.store(2.5f32.to_bits(), Ordering::Relaxed);
+        player.set_on_fire_for_ticks(100);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(player.get_entity().fire_ticks.load(Ordering::Relaxed), 50);
+
+        server.shutdown().await;
+        Ok(())
     }
 }

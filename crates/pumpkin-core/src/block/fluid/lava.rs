@@ -7,6 +7,7 @@ use crate::{
         fluid::FluidBehaviour,
     },
     entity::EntityBase,
+    plugin::api::events::entity::entity_combust_by_block::EntityCombustByBlockEvent,
     world::World,
 };
 use pumpkin_data::fluid::FlowingFluidProperties;
@@ -177,7 +178,29 @@ impl FluidBehaviour for FlowingLava {
     fn on_entity_collision(&self, entity: &dyn EntityBase) {
         let base_entity = entity.get_entity();
         if !base_entity.is_fire_immune() {
-            entity.set_on_fire_for(15.0);
+            let mut duration = 15.0f32;
+            if let Some(server) = base_entity.world.load().server.upgrade()
+                && server
+                    .plugin_manager
+                    .has_handlers::<EntityCombustByBlockEvent>()
+            {
+                let event = server.plugin_manager.fire_blocking(
+                    &server,
+                    EntityCombustByBlockEvent::new(
+                        base_entity.entity_id,
+                        base_entity.block_pos.load(),
+                        duration,
+                    ),
+                );
+                if event.cancelled {
+                    duration = 0.0;
+                } else {
+                    duration = event.duration;
+                }
+            }
+            if duration.is_finite() && duration > 0.0 {
+                entity.set_on_fire_for(duration);
+            }
 
             // Also apply lava damage and vanilla generic burn sound when damage lands.
             if base_entity.damage(entity, 4.0, DamageType::LAVA) {

@@ -1554,6 +1554,7 @@ impl World {
                         return false;
                     }
                     live.remove(&pos);
+                    self.custom_block_entity_data.remove(&pos);
                     if entity.is_ticking() {
                         self.untrack_ticking_block_entity(chunk_pos, &pos);
                     }

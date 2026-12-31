@@ -388,8 +388,12 @@ pub fn update_entity_pdc<R>(
 }
 
 /// Reads the [`PersistentDataContainer`] attached to a block entity position in `world`.
+///
+/// Promotes any lazily-loaded block entity at `pos` from its chunk's pending NBT first so
+/// persisted `"PumpkinCustomData"` is visible immediately after chunk load or server restart.
 #[must_use]
 pub fn read_block_entity_pdc(world: &World, pos: &BlockPos) -> PersistentDataContainer {
+    let _ = world.get_block_entity(pos);
     world
         .custom_block_entity_data
         .get(pos)
@@ -455,7 +459,11 @@ fn update_block_entity_pdc_in_map<R, S: std::hash::BuildHasher + Clone>(
 
 /// Writes `pdc` to a block entity position in `world`, pruning empty entries cleanly,
 /// and marks the containing loaded chunk dirty so the change is persisted on save.
+///
+/// Promotes any lazily-loaded block entity at `pos` first so writes are synced into the
+/// chunk's block-entity NBT on save and never overwritten by a later lazy promotion.
 pub fn write_block_entity_pdc(world: &World, pos: &BlockPos, pdc: &PersistentDataContainer) {
+    let _ = world.get_block_entity(pos);
     if write_block_entity_pdc_in_map(&world.custom_block_entity_data, pos, pdc) {
         world.level.read_chunk_sync(&pos.chunk_position(), |chunk| {
             chunk.mark_dirty(true);
@@ -465,11 +473,15 @@ pub fn write_block_entity_pdc(world: &World, pos: &BlockPos, pdc: &PersistentDat
 
 /// Atomically reads, mutates, and writes back a block entity's [`PersistentDataContainer`],
 /// marking the containing loaded chunk dirty when modified.
+///
+/// Promotes any lazily-loaded block entity at `pos` first so pre-existing persisted keys
+/// are preserved during read-modify-write updates.
 pub fn update_block_entity_pdc<R>(
     world: &World,
     pos: &BlockPos,
     f: impl FnOnce(&mut PersistentDataContainer) -> R,
 ) -> R {
+    let _ = world.get_block_entity(pos);
     let (result, modified) =
         update_block_entity_pdc_in_map(&world.custom_block_entity_data, pos, f);
     if modified {
@@ -490,12 +502,19 @@ pub fn read_chunk_pdc(chunk: &ChunkData) -> PersistentDataContainer {
     PersistentDataContainer::read_from_parent_nbt(&custom_data)
 }
 
-/// Writes `pdc` to a [`ChunkData`] and marks the chunk dirty so it is persisted on save.
+/// Writes `pdc` to a [`ChunkData`] and marks the chunk dirty when modified so it is persisted on save.
 pub fn write_chunk_pdc(chunk: &ChunkData, pdc: &PersistentDataContainer) {
     let mut custom_data = chunk
         .custom_data
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pdc.is_empty()
+        && !custom_data
+            .child_tags
+            .contains_key(PersistentDataContainer::ROOT_NBT_KEY)
+    {
+        return;
+    }
     pdc.write_to_parent_nbt(&mut custom_data);
     drop(custom_data);
     chunk.mark_dirty(true);
@@ -894,5 +913,241 @@ mod tests {
         let ((), modified) = update_block_entity_pdc_in_map(&map, &pos, PersistentDataContainer::clear);
         assert!(modified);
         assert!(!map.contains_key(&pos));
+    }
+
+    #[test]
+    fn item_stack_pdc_survives_full_item_nbt_restart_round_trip() {
+        let k_owner = NamespacedKey::new("shop", "owner").expect("valid key");
+        let k_uses = NamespacedKey::new("shop", "uses").expect("valid key");
+        let k_bound = NamespacedKey::new("shop", "soulbound").expect("valid key");
+        let k_meta = NamespacedKey::new("shop", "meta").expect("valid key");
+
+        let mut stack = ItemStack::new(3, &Item::NETHERITE_PICKAXE);
+        let mut custom = NbtCompound::new();
+        custom.put_string("vanilla_tag", "keep".to_owned());
+        stack.set_data_component(CustomDataImpl::new(custom));
+
+        update_item_pdc(&mut stack, |pdc| {
+            pdc.set(&k_owner, PdcValue::String("steve".to_owned()));
+            pdc.set(&k_uses, PdcValue::Long(987_654_321));
+            pdc.set(&k_bound, PdcValue::Bool(true));
+            pdc.set(
+                &k_meta,
+                PdcValue::Compound(BTreeMap::from([
+                    ("tier".to_owned(), PdcValue::Int(4)),
+                    ("bytes".to_owned(), PdcValue::ByteArray(vec![1, 2, 254])),
+                ])),
+            );
+        });
+
+        let item_nbt = stack
+            .to_nbt()
+            .expect("non-empty item stack should encode via ItemStack::to_nbt");
+        let wire = nbt_binary_round_trip(item_nbt);
+        let reloaded = ItemStack::read_item_stack(&wire)
+            .expect("reloaded ItemStack should decode via ItemStack::read_item_stack");
+
+        assert_eq!(reloaded.item.id, Item::NETHERITE_PICKAXE.id);
+        assert_eq!(reloaded.item_count, 3);
+        assert_eq!(
+            reloaded
+                .get_data_component::<CustomDataImpl>()
+                .and_then(|c| c.data.get_string("vanilla_tag")),
+            Some("keep")
+        );
+
+        let restored_pdc = read_item_pdc(&reloaded);
+        assert_eq!(restored_pdc.get_string(&k_owner), Some("steve"));
+        assert_eq!(restored_pdc.get_long(&k_uses), Some(987_654_321));
+        assert_eq!(restored_pdc.get_bool(&k_bound), Some(true));
+        assert_eq!(
+            restored_pdc.get(&k_meta),
+            Some(&PdcValue::Compound(BTreeMap::from([
+                ("tier".to_owned(), PdcValue::Int(4)),
+                ("bytes".to_owned(), PdcValue::ByteArray(vec![1, 2, 254])),
+            ])))
+        );
+    }
+
+    #[test]
+    fn entity_pdc_survives_real_entity_nbt_restart_round_trip() {
+        use crate::test_support::TestWorld;
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_util::math::vector3::Vector3;
+
+        let world = TestWorld::new();
+        let k_boss = NamespacedKey::new("arena", "boss_tier").expect("valid key");
+        let k_tag = NamespacedKey::new("arena", "spawn_tag").expect("valid key");
+        let k_enraged = NamespacedKey::new("arena", "enraged").expect("valid key");
+
+        let entity = Entity::new(
+            (*world).clone(),
+            Vector3::new(10.5, 64.0, -4.5),
+            &EntityType::ZOMBIE,
+        );
+        entity
+            .custom_data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put_string("other_plugin", "preserved".to_owned());
+
+        write_entity_pdc(&entity, &{
+            let mut pdc = PersistentDataContainer::new();
+            pdc.set(&k_boss, PdcValue::Int(7));
+            pdc.set(&k_enraged, PdcValue::Bool(true));
+            pdc
+        });
+        update_entity_pdc(&entity, |pdc| {
+            pdc.set(&k_tag, PdcValue::String("wave_3".to_owned()));
+        });
+
+        let mut saved_nbt = NbtCompound::new();
+        entity.write_nbt(&mut saved_nbt);
+        let wire_nbt = nbt_binary_round_trip(saved_nbt);
+
+        let reloaded = Entity::new(
+            (*world).clone(),
+            Vector3::new(0.0, 0.0, 0.0),
+            &EntityType::ZOMBIE,
+        );
+        reloaded.read_nbt_non_mut(&wire_nbt);
+
+        assert_eq!(
+            reloaded
+                .custom_data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_string("other_plugin"),
+            Some("preserved")
+        );
+        let reloaded_pdc = read_entity_pdc(&reloaded);
+        assert_eq!(reloaded_pdc.get_int(&k_boss), Some(7));
+        assert_eq!(reloaded_pdc.get_bool(&k_enraged), Some(true));
+        assert_eq!(reloaded_pdc.get_string(&k_tag), Some("wave_3"));
+
+        // Clearing PDC removes `pumpkin_pdc` while preserving unrelated entity custom data.
+        write_entity_pdc(&reloaded, &PersistentDataContainer::new());
+        let mut cleared_nbt = NbtCompound::new();
+        reloaded.write_nbt(&mut cleared_nbt);
+        let cleared_wire = nbt_binary_round_trip(cleared_nbt);
+
+        let reloaded_cleared = Entity::new(
+            (*world).clone(),
+            Vector3::new(0.0, 0.0, 0.0),
+            &EntityType::ZOMBIE,
+        );
+        reloaded_cleared.read_nbt_non_mut(&cleared_wire);
+        assert!(read_entity_pdc(&reloaded_cleared).is_empty());
+        assert_eq!(
+            reloaded_cleared
+                .custom_data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_string("other_plugin"),
+            Some("preserved")
+        );
+    }
+
+    #[tokio::test]
+    async fn block_entity_and_chunk_pdc_survive_real_server_restart_without_pre_promotion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::block::entities::chest::ChestBlockEntity;
+        use std::sync::Arc;
+
+        let folder = tempfile::tempdir()?;
+        let chunk_pos = Vector2::new(0, 0);
+        let chest_a_pos = BlockPos::new(2, 64, 3);
+        let chest_b_pos = BlockPos::new(4, 64, 3);
+
+        let k_owner = NamespacedKey::new("claims", "owner").expect("valid key");
+        let k_level = NamespacedKey::new("claims", "level").expect("valid key");
+        let k_extra = NamespacedKey::new("claims", "extra").expect("valid key");
+        let k_chunk_region = NamespacedKey::new("claims", "region").expect("valid key");
+
+        // Boot #1: create two chests, attach block-entity PDC and chunk PDC, save, and shut down.
+        let server1 = crate::entity::ai::test_support::server(&folder).await?;
+        let world1 = server1
+            .worlds
+            .load()
+            .first()
+            .cloned()
+            .ok_or("missing overworld on boot #1")?;
+        world1.level.get_or_fetch_chunk(chunk_pos, |_| ()).await;
+
+        world1.add_block_entity(Arc::new(ChestBlockEntity::new(chest_a_pos)));
+        world1.add_block_entity(Arc::new(ChestBlockEntity::new(chest_b_pos)));
+
+        write_block_entity_pdc(&world1, &chest_a_pos, &{
+            let mut pdc = PersistentDataContainer::new();
+            pdc.set(&k_owner, PdcValue::String("alice".to_owned()));
+            pdc.set(&k_level, PdcValue::Int(3));
+            pdc
+        });
+        write_block_entity_pdc(&world1, &chest_b_pos, &{
+            let mut pdc = PersistentDataContainer::new();
+            pdc.set(&k_owner, PdcValue::String("bob".to_owned()));
+            pdc
+        });
+        world1.level.read_chunk_sync(&chunk_pos, |chunk| {
+            write_chunk_pdc(chunk, &{
+                let mut pdc = PersistentDataContainer::new();
+                pdc.set(&k_chunk_region, PdcValue::String("spawn_east".to_owned()));
+                pdc
+            });
+        });
+
+        world1.save().await?;
+        server1.shutdown().await;
+
+        // Boot #2: reload chunk from Anvil disk without pre-promoting block entities.
+        let server2 = crate::entity::ai::test_support::server(&folder).await?;
+        let world2 = server2
+            .worlds
+            .load()
+            .first()
+            .cloned()
+            .ok_or("missing overworld on boot #2")?;
+        world2.level.get_or_fetch_chunk(chunk_pos, |_| ()).await;
+
+        // Reading block entity A BEFORE calling `get_block_entity` must still find persisted PDC.
+        let reloaded_a = read_block_entity_pdc(&world2, &chest_a_pos);
+        assert_eq!(reloaded_a.get_string(&k_owner), Some("alice"));
+        assert_eq!(reloaded_a.get_int(&k_level), Some(3));
+
+        // Updating unpromoted block entity B BEFORE calling `get_block_entity` must preserve
+        // existing persisted keys AND persist the update across another restart.
+        update_block_entity_pdc(&world2, &chest_b_pos, |pdc| {
+            assert_eq!(pdc.get_string(&k_owner), Some("bob"));
+            pdc.set(&k_extra, PdcValue::Long(42));
+        });
+
+        let reloaded_chunk_pdc = world2
+            .level
+            .read_chunk_sync(&chunk_pos, |chunk| read_chunk_pdc(chunk))
+            .ok_or("chunk should be loaded on boot #2")?;
+        assert_eq!(
+            reloaded_chunk_pdc.get_string(&k_chunk_region),
+            Some("spawn_east")
+        );
+
+        world2.save().await?;
+        server2.shutdown().await;
+
+        // Boot #3: verify chest B's read-modify-write update survived a second full restart.
+        let server3 = crate::entity::ai::test_support::server(&folder).await?;
+        let world3 = server3
+            .worlds
+            .load()
+            .first()
+            .cloned()
+            .ok_or("missing overworld on boot #3")?;
+        world3.level.get_or_fetch_chunk(chunk_pos, |_| ()).await;
+
+        let reloaded_b = read_block_entity_pdc(&world3, &chest_b_pos);
+        assert_eq!(reloaded_b.get_string(&k_owner), Some("bob"));
+        assert_eq!(reloaded_b.get_long(&k_extra), Some(42));
+
+        server3.shutdown().await;
+        Ok(())
     }
 }

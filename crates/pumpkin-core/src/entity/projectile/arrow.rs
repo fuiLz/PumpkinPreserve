@@ -942,7 +942,30 @@ impl ArrowEntity {
 
         let fire_ticks = target_entity.fire_ticks.load(Ordering::Relaxed);
         if self.is_on_fire() {
-            target_entity.set_on_fire_for(Self::IGNITE_SECONDS);
+            let mut seconds = Self::IGNITE_SECONDS;
+            let mut combust = true;
+            if let Some(server) = world.server.upgrade()
+                && server
+                    .plugin_manager
+                    .has_handlers::<crate::plugin::api::events::entity::entity_combust_by_entity::EntityCombustByEntityEvent>()
+            {
+                let event = server.plugin_manager.fire_blocking(
+                    &server,
+                    crate::plugin::api::events::entity::entity_combust_by_entity::EntityCombustByEntityEvent::new(
+                        target_entity.entity_id,
+                        entity.entity_id,
+                        seconds,
+                    ),
+                );
+                if event.cancelled {
+                    combust = false;
+                } else {
+                    seconds = event.duration;
+                }
+            }
+            if combust && seconds.is_finite() && seconds > 0.0 {
+                target_entity.set_on_fire_for(seconds);
+            }
         }
 
         let shooter = self.owner.get_player(&world);

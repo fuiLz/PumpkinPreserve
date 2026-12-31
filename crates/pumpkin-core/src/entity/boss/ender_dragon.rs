@@ -504,7 +504,28 @@ impl EnderDragonEntity {
             && damage_type.has_tag(&tag::DamageType::MINECRAFT_CANNOT_HURT_PERCHING_ENDER_DRAGON)
         {
             if let Some(direct) = source {
-                direct.set_on_fire_for(1.0);
+                let mut seconds = 1.0f32;
+                if let Some(server) = self.get_entity().world.load().server.upgrade()
+                    && server
+                        .plugin_manager
+                        .has_handlers::<crate::plugin::api::events::entity::entity_combust_by_entity::EntityCombustByEntityEvent>()
+                {
+                    let event = server.plugin_manager.fire_blocking(
+                        &server,
+                        crate::plugin::api::events::entity::entity_combust_by_entity::EntityCombustByEntityEvent::new(
+                            direct.get_entity().entity_id,
+                            self.get_entity().entity_id,
+                            seconds,
+                        ),
+                    );
+                    if event.cancelled {
+                        return false;
+                    }
+                    seconds = event.duration;
+                }
+                if seconds.is_finite() && seconds > 0.0 {
+                    direct.set_on_fire_for(seconds);
+                }
             }
             return false;
         }

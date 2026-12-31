@@ -580,7 +580,28 @@ impl ZombieEntityBase {
             && entity.is_on_fire()
             && mob.get_random().random::<f32>() < difficulty * 0.3
         {
-            target.set_on_fire_for((2 * difficulty as i32) as f32);
+            let mut seconds = (2 * difficulty as i32) as f32;
+            if let Some(server) = world.server.upgrade()
+                && server
+                    .plugin_manager
+                    .has_handlers::<crate::plugin::api::events::entity::entity_combust_by_entity::EntityCombustByEntityEvent>()
+            {
+                let event = server.plugin_manager.fire_blocking(
+                    &server,
+                    crate::plugin::api::events::entity::entity_combust_by_entity::EntityCombustByEntityEvent::new(
+                        target.get_entity().entity_id,
+                        entity.entity_id,
+                        seconds,
+                    ),
+                );
+                if event.cancelled {
+                    return true;
+                }
+                seconds = event.duration;
+            }
+            if seconds.is_finite() && seconds > 0.0 {
+                target.set_on_fire_for(seconds);
+            }
         }
         true
     }

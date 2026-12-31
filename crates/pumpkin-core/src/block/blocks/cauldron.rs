@@ -10,6 +10,7 @@ use crate::entity::EntityBase;
 use crate::entity::player::Player;
 use crate::item::items::bucket::create_filled_result;
 use crate::item::items::glass_bottle::water_bottle;
+use crate::plugin::api::events::entity::entity_combust_by_block::EntityCombustByBlockEvent;
 use crate::plugin::block::cauldron_level_change::{CauldronChangeReason, CauldronLevelChangeEvent};
 use crate::world::World;
 use pumpkin_data::block_properties::WaterCauldronLikeProperties;
@@ -672,7 +673,29 @@ impl BlockBehaviour for CauldronBlock {
             BlockId::LAVA_CAULDRON => {
                 base_entity.set_frozen_ticks(0);
                 if !base_entity.is_fire_immune() {
-                    args.entity.set_on_fire_for(15.0);
+                    let mut duration = 15.0f32;
+                    if let Some(server) = args.world.server.upgrade()
+                        && server
+                            .plugin_manager
+                            .has_handlers::<EntityCombustByBlockEvent>()
+                    {
+                        let event = server.plugin_manager.fire_blocking(
+                            &server,
+                            EntityCombustByBlockEvent::new(
+                                base_entity.entity_id,
+                                *args.position,
+                                duration,
+                            ),
+                        );
+                        if event.cancelled {
+                            duration = 0.0;
+                        } else {
+                            duration = event.duration;
+                        }
+                    }
+                    if duration.is_finite() && duration > 0.0 {
+                        args.entity.set_on_fire_for(duration);
+                    }
                     if args.entity.damage(args.entity, 4.0, DamageType::LAVA) {
                         let pitch = 2.0 + rand::rng().random::<f32>() * 0.4;
                         args.entity

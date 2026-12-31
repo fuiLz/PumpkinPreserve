@@ -1,13 +1,17 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use pumpkin_data::block_properties::{SnowLikeProperties, WaterLikeProperties};
+use pumpkin_data::block_properties::{
+    BedPart, DoubleBlockHalf, OakDoorLikeProperties, SmallDripleafLikeProperties,
+    SnowLikeProperties, TallSeagrassLikeProperties, WaterLikeProperties, WhiteBedLikeProperties,
+};
 use pumpkin_data::data_component_impl::{BlockEntityDataImpl, BlockStateImpl, CanPlaceOnImpl};
 use pumpkin_data::entity::EntityType;
+use pumpkin_data::fluid::Fluid;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::tag::{self, Taggable};
-use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId, translation};
+use pumpkin_data::{Block, BlockDirection, BlockId, BlockState, BlockStateId, translation};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::GameMode;
 use pumpkin_util::math::boundingbox::BoundingBox;
@@ -26,6 +30,7 @@ use crate::entity::EntityBase;
 use crate::entity::player::Player;
 use crate::entity::player::advancement::trigger::AdvancementTrigger;
 use crate::plugin::block::block_can_build::BlockCanBuildEvent;
+use crate::plugin::block::block_multi_place::BlockMultiPlaceEvent;
 use crate::plugin::block::block_place::BlockPlaceEvent;
 use crate::server::Server;
 use crate::world::World;
@@ -35,6 +40,68 @@ use crate::world::game_event::GameEventContext;
 pub enum BlockPlacingError {
     InvalidGamemode,
     BlockOutOfWorld,
+}
+
+fn secondary_placed_block(
+    world: &World,
+    placed_block: &Block,
+    new_state: BlockStateId,
+    pos: BlockPos,
+) -> Option<(BlockPos, BlockStateId)> {
+    if placed_block.has_tag(&tag::Block::MINECRAFT_BEDS) || placed_block == &Block::STRAW_BED {
+        let props = WhiteBedLikeProperties::from_state_id(new_state);
+        if props.part == BedPart::Foot {
+            let mut head_props = WhiteBedLikeProperties::default(placed_block);
+            head_props.facing = props.facing;
+            head_props.part = BedPart::Head;
+            let head_pos = pos.offset(props.facing.to_offset());
+            return Some((head_pos, head_props.to_state_id(placed_block)));
+        }
+        return None;
+    }
+
+    if placed_block.has_tag(&tag::Block::MINECRAFT_DOORS) {
+        let mut props = OakDoorLikeProperties::from_state_id(new_state);
+        if props.half == DoubleBlockHalf::Lower {
+            props.half = DoubleBlockHalf::Upper;
+            return Some((pos.up(), props.to_state_id(placed_block)));
+        }
+        return None;
+    }
+
+    if matches!(
+        placed_block.id,
+        BlockId::TALL_GRASS
+            | BlockId::LARGE_FERN
+            | BlockId::PITCHER_PLANT
+            | BlockId::SUNFLOWER
+            | BlockId::LILAC
+            | BlockId::PEONY
+            | BlockId::ROSE_BUSH
+            | BlockId::TALL_SEAGRASS
+    ) {
+        let mut props = TallSeagrassLikeProperties::from_state_id(new_state);
+        if props.half == DoubleBlockHalf::Lower {
+            props.half = DoubleBlockHalf::Upper;
+            return Some((pos.up(), props.to_state_id(placed_block)));
+        }
+        return None;
+    }
+
+    if placed_block == &Block::SMALL_DRIPLEAF {
+        let props = SmallDripleafLikeProperties::from_state_id(new_state);
+        if props.half == DoubleBlockHalf::Lower {
+            let up_pos = pos.up();
+            let mut upper_props = SmallDripleafLikeProperties::default(&Block::SMALL_DRIPLEAF);
+            upper_props.facing = props.facing;
+            let (fluid, fluid_state) = world.get_fluid_and_fluid_state(&up_pos);
+            upper_props.waterlogged = fluid.id == Fluid::WATER.id && fluid_state.is_still;
+            upper_props.half = DoubleBlockHalf::Upper;
+            return Some((up_pos, upper_props.to_state_id(&Block::SMALL_DRIPLEAF)));
+        }
+    }
+
+    None
 }
 
 pub(crate) fn can_replace_with_other_block(block: &Block, state: &BlockState) -> bool {
@@ -322,6 +389,23 @@ impl BlockRegistry {
             }
         }
 
+        if server
+            .plugin_manager
+            .has_handlers::<BlockMultiPlaceEvent>()
+            && let Some((second_pos, second_state)) =
+                secondary_placed_block(&world, placed_block, new_state, final_block_pos)
+        {
+            let mut multi_event = BlockMultiPlaceEvent::new(
+                player.clone(),
+                world.clone(),
+                vec![(final_block_pos, new_state), (second_pos, second_state)],
+            );
+            multi_event = server.plugin_manager.fire_blocking(server, multi_event);
+            if multi_event.cancelled || !Arc::ptr_eq(&player.world(), &world) {
+                return Ok(None);
+            }
+        }
+
         // A placement callback may have replaced the validated target, even with the same block.
         if world
             .set_block_state_if(
@@ -492,5 +576,112 @@ mod replacement_tests {
                 expected
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_place_tests {
+    use super::secondary_placed_block;
+    use crate::test_support::TestWorld;
+    use pumpkin_data::{
+        Block,
+        block_properties::{
+            BedPart, DoubleBlockHalf, HorizontalFacing, OakDoorLikeProperties,
+            SmallDripleafLikeProperties, TallSeagrassLikeProperties, WhiteBedLikeProperties,
+        },
+    };
+    use pumpkin_util::math::position::BlockPos;
+
+    #[test]
+    fn secondary_placed_block_resolves_beds_doors_tall_plants_and_dripleaf() {
+        let world = TestWorld::new();
+        let origin = BlockPos::new(10, 64, 10);
+
+        // Bed (Foot -> Head in facing direction)
+        let mut bed_foot = WhiteBedLikeProperties::default(&Block::RED_BED);
+        bed_foot.part = BedPart::Foot;
+        bed_foot.facing = HorizontalFacing::East;
+        let bed_second = secondary_placed_block(
+            &world,
+            &Block::RED_BED,
+            bed_foot.to_state_id(&Block::RED_BED),
+            origin,
+        )
+        .expect("bed foot should produce head block");
+        assert_eq!(bed_second.0, BlockPos::new(11, 64, 10));
+        let head_props = WhiteBedLikeProperties::from_state_id(bed_second.1);
+        assert_eq!(head_props.part, BedPart::Head);
+        assert_eq!(head_props.facing, HorizontalFacing::East);
+
+        // Straw bed (Foot -> Head)
+        let mut straw_foot = WhiteBedLikeProperties::default(&Block::STRAW_BED);
+        straw_foot.part = BedPart::Foot;
+        straw_foot.facing = HorizontalFacing::North;
+        let straw_second = secondary_placed_block(
+            &world,
+            &Block::STRAW_BED,
+            straw_foot.to_state_id(&Block::STRAW_BED),
+            origin,
+        )
+        .expect("straw bed foot should produce head block");
+        assert_eq!(straw_second.0, BlockPos::new(10, 64, 9));
+        assert_eq!(
+            WhiteBedLikeProperties::from_state_id(straw_second.1).part,
+            BedPart::Head
+        );
+
+        // Door (Lower -> Upper at y + 1)
+        let mut door_lower = OakDoorLikeProperties::default(&Block::OAK_DOOR);
+        door_lower.half = DoubleBlockHalf::Lower;
+        let door_second = secondary_placed_block(
+            &world,
+            &Block::OAK_DOOR,
+            door_lower.to_state_id(&Block::OAK_DOOR),
+            origin,
+        )
+        .expect("lower door should produce upper door");
+        assert_eq!(door_second.0, origin.up());
+        assert_eq!(
+            OakDoorLikeProperties::from_state_id(door_second.1).half,
+            DoubleBlockHalf::Upper
+        );
+
+        // Tall plant (Lower -> Upper at y + 1)
+        let mut sunflower = TallSeagrassLikeProperties::default(&Block::SUNFLOWER);
+        sunflower.half = DoubleBlockHalf::Lower;
+        let sunflower_second = secondary_placed_block(
+            &world,
+            &Block::SUNFLOWER,
+            sunflower.to_state_id(&Block::SUNFLOWER),
+            origin,
+        )
+        .expect("lower sunflower should produce upper half");
+        assert_eq!(sunflower_second.0, origin.up());
+        assert_eq!(
+            TallSeagrassLikeProperties::from_state_id(sunflower_second.1).half,
+            DoubleBlockHalf::Upper
+        );
+
+        // Small dripleaf (Lower -> Upper at y + 1)
+        let mut dripleaf = SmallDripleafLikeProperties::default(&Block::SMALL_DRIPLEAF);
+        dripleaf.half = DoubleBlockHalf::Lower;
+        dripleaf.facing = HorizontalFacing::West;
+        let dripleaf_second = secondary_placed_block(
+            &world,
+            &Block::SMALL_DRIPLEAF,
+            dripleaf.to_state_id(&Block::SMALL_DRIPLEAF),
+            origin,
+        )
+        .expect("lower small dripleaf should produce upper half");
+        assert_eq!(dripleaf_second.0, origin.up());
+        let dripleaf_upper = SmallDripleafLikeProperties::from_state_id(dripleaf_second.1);
+        assert_eq!(dripleaf_upper.half, DoubleBlockHalf::Upper);
+        assert_eq!(dripleaf_upper.facing, HorizontalFacing::West);
+
+        // Regular single-block placement returns None
+        assert!(
+            secondary_placed_block(&world, &Block::STONE, Block::STONE.default_state.id, origin)
+                .is_none()
+        );
     }
 }
